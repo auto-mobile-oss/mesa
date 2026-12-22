@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE
 // Composition-quad microbenchmark for a Vulkan driver: what gfxstream's CompositorVk does per frame,
 // on its own. Each frame clears a WxH RGBA8 or BGRA8 target in a render pass and draws LAYERS
 // full-screen textured quads of an opaque gradient into it, then one of a translucent color, with
@@ -32,6 +33,7 @@
 
 #define _POSIX_C_SOURCE 200112L  // clock_gettime, CLOCK_MONOTONIC; snprintf
 
+#include <sys/resource.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,11 +135,14 @@ int main(int argc, char** argv) {
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
     const char* dump = NULL;
+    int opaque_first = 0, no_overlay = 0;
     int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
         else if (!strcmp(argv[i], "--bgra")) bgra = 1;
+        else if (!strcmp(argv[i], "--opaque-first")) opaque_first = 1;
+        else if (!strcmp(argv[i], "--no-overlay")) no_overlay = 1, check = 0;
         else if (!strcmp(argv[i], "--fade")) fade = 1;
         else if (!strcmp(argv[i], "--push")) push = 1;
         else if (!strcmp(argv[i], "--query")) query = 1;
@@ -363,6 +368,12 @@ int main(int argc, char** argv) {
     VkPipeline pipe;
     CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe));
 
+    VkPipeline first = pipe;
+    if (opaque_first) {
+        blend.blendEnable = VK_FALSE;
+        CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &first));
+    }
+
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0};
     VkCommandPool cpool;
     CHECK(vkCreateCommandPool(dev, &cpci, NULL, &cpool));
@@ -430,11 +441,15 @@ int main(int argc, char** argv) {
         vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &zero);
         vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, first);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
         if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
-        for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
-        if (!scaled) {
+        for (uint32_t l = 0; l < layers; l++) {
+            if (l == 1) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        }
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        if (!scaled && !no_overlay) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
             vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
         }
@@ -444,14 +459,19 @@ int main(int argc, char** argv) {
     CHECK(vkEndCommandBuffer(cb));
     si.pCommandBuffers = &cb;
 
+    struct rusage ru0, ru1;
     double* t = malloc(sizeof(double) * frames);
     for (uint32_t f = 0; f < warmup + frames; f++) {
+        if (f == warmup) getrusage(RUSAGE_SELF, &ru0);
         double t0 = now_ms();
         CHECK(vkQueueSubmit(queue, 1, &si, fence));
         CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
         CHECK(vkResetFences(dev, 1, &fence));
         if (f >= warmup) t[f - warmup] = now_ms() - t0;
     }
+    getrusage(RUSAGE_SELF, &ru1);
+#define RUMS(r) ((r).ru_utime.tv_sec * 1e3 + (r).ru_utime.tv_usec / 1e3 + (r).ru_stime.tv_sec * 1e3 + (r).ru_stime.tv_usec / 1e3)
+    fprintf(stderr, "cpu_ms %.3f\n", (RUMS(ru1) - RUMS(ru0)) / frames);
     qsort(t, frames, sizeof t[0], cmp_double);
 
     char counts[96] = "";

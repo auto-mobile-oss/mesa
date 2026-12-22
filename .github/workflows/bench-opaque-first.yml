@@ -1,0 +1,41 @@
+name: bench opaque first
+on:
+  push:
+    branches: ['bench/opaque-first']
+permissions:
+  contents: read
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        copy: [1, 2, 3]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with: {persist-credentials: false, sparse-checkout: simee}
+      - run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends build-essential libvulkan-dev glslang-tools
+      - env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          arch=$(uname -m); [ "$arch" = aarch64 ] && arch=arm64
+          gh release download lavapipe-26.2.8-3 --repo auto-mobile-oss/gfxstream --dir d --pattern "lavapipe-26.2.8-3-linux-$arch.tar.gz" --pattern SHA256SUMS
+          (cd d && grep " lavapipe-26.2.8-3-linux-$arch.tar.gz\$" SHA256SUMS | sha256sum --check)
+          mkdir lvp && tar -xzf d/*.tar.gz -C lvp --strip-components=1
+          cc -O2 -std=c11 -o qb simee/bench/quadbench.c -lvulkan -lm
+          glslangValidator -V -o v.spv simee/bench/compositor.vert; glslangValidator -V -o t.spv simee/bench/texture.frag
+          lscpu | grep 'Model name'
+          export VK_DRIVER_FILES=$PWD/lvp/lib64/vulkan/lvp_icd.json VK_ICD_FILENAMES=$PWD/lvp/lib64/vulkan/lvp_icd.json
+          for r in 1 2 3 4 5 6; do
+            arms="blend opaque"; [ $((r % 2)) = 0 ] && arms="opaque blend"
+            for c in "one|--layers 1 --no-overlay" "one-overlay|--layers 1" "three-overlay|--layers 3" "scaled|--scaled --width 1080 --height 2400"; do
+              for a in $arms; do
+                x=; [ $a = opaque ] && x=--opaque-first
+                n=${c%%|*}
+                j=$(./qb v.spv t.spv ${c#*|} $x --frames 150 --dump $n-$a.rgba 2>err)
+                echo "RESULT $n $a $(grep -o 'ms_p50": [0-9.]*' <<<"$j" | cut -d' ' -f2) $(grep cpu_ms err | cut -d' ' -f2)"
+              done
+            done
+          done
+          for n in one one-overlay three-overlay scaled; do cmp $n-blend.rgba $n-opaque.rgba && echo "SAME $n"; done
