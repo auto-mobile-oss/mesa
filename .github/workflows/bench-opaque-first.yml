@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+        runner: [ubuntu-22.04-arm]
         copy: [1, 2, 3]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -25,7 +25,7 @@ jobs:
           mkdir lvp && tar -xzf d/*.tar.gz -C lvp --strip-components=1
           cc -O2 -std=c11 -o qb simee/bench/quadbench.c -lvulkan -lm
           glslangValidator -V -o v.spv simee/bench/compositor.vert; glslangValidator -V -o t.spv simee/bench/texture.frag
-          lscpu | grep 'Model name'
+          lscpu | grep -E 'Model name|Vendor ID' || true
           export VK_DRIVER_FILES=$PWD/lvp/lib64/vulkan/lvp_icd.json VK_ICD_FILENAMES=$PWD/lvp/lib64/vulkan/lvp_icd.json
           for r in 1 2 3 4 5 6; do
             arms="blend opaque"; [ $((r % 2)) = 0 ] && arms="opaque blend"
