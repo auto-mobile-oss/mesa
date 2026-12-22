@@ -3965,6 +3965,8 @@ generate_variant(struct llvmpipe_context *lp,
     * the linear path.
     */
    const bool linear_pipeline =
+         !key->blend.alpha_to_coverage &&
+         !key->blend.alpha_to_one &&
          !key->stencil[0].enabled &&
          !key->depth.enabled &&
          !key->depth.depth_bounds_test &&
