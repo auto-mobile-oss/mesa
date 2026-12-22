@@ -137,13 +137,13 @@ lp_fs_linear_run(const struct lp_rast_state *state,
          state->jit_context.u8_blend_color[32] +
          (state->jit_context.u8_blend_color[16] << 8) +
          (state->jit_context.u8_blend_color[0] << 16) +
-         (state->jit_context.u8_blend_color[48] << 24);
+         ((uint32_t)state->jit_context.u8_blend_color[48] << 24);
    } else {
       jit.blend_color =
-         (state->jit_context.u8_blend_color[32] << 24) +
-         (state->jit_context.u8_blend_color[16] << 16) +
-         (state->jit_context.u8_blend_color[0] << 8) +
-         (state->jit_context.u8_blend_color[48] << 0);
+         state->jit_context.u8_blend_color[0] +
+         (state->jit_context.u8_blend_color[16] << 8) +
+         (state->jit_context.u8_blend_color[32] << 16) +
+         ((uint32_t)state->jit_context.u8_blend_color[48] << 24);
    }
 
    jit.alpha_ref_value = float_to_ubyte(state->jit_context.alpha_ref_value);
