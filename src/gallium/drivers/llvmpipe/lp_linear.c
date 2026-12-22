@@ -343,7 +343,8 @@ lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
 
       /* XXX: Relax this once setup premultiplies by oow:
        */
-      if (info->base.input_interpolate[unit] != TGSI_INTERPOLATE_PERSPECTIVE) {
+      const unsigned coord = tex_info->coord[0].u.index;
+      if (info->base.input_interpolate[coord] != TGSI_INTERPOLATE_PERSPECTIVE) {
          if (LP_DEBUG & DEBUG_LINEAR)
             debug_printf(" -- samp[%d]: texcoord not perspective\n", i);
          goto fail;
