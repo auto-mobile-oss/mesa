@@ -128,12 +128,12 @@ lp_fs_linear_run(const struct lp_rast_state *state,
 
    for (int i = 0; i < nr_consts; i++){
       float val = state->jit_resources.constants[0].f[i];
-      if (val < 0.0f || val > 1.0f) {
+      if (!(val >= 0.0f && val <= 1.0f)) {
          if (LP_DEBUG & DEBUG_LINEAR2)
             debug_printf("  -- const[%d] out of range %f\n", i, val);
          goto fail;
       }
-      constants[i] = (uint8_t)(val * 255.0f);
+      constants[i] = float_to_ubyte(val);
    }
 
    struct lp_jit_linear_context jit;
