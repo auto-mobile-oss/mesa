@@ -408,9 +408,11 @@ get_alu_src(struct lp_build_nir_aos_context *bld,
    LLVMValueRef value = get_src(bld, src.src);
    assert(value);
 
-   /* check if swizzling needed for the src vector */
-   bool need_swizzle = false;
-   for (unsigned i = 0; i < src_components; ++i) {
+   /* Check if swizzling is needed for the src vector.  A scalar is in every
+    * lane already, and has to be when it is taken from a vector.
+    */
+   bool need_swizzle = src_components > 1 && num_components == 1;
+   for (unsigned i = 0; src_components > 1 && i < num_components; ++i) {
       if (src.swizzle[i] != i) {
          need_swizzle = true;
          break;
@@ -431,20 +433,23 @@ get_alu_src(struct lp_build_nir_aos_context *bld,
 
          // Do our own swizzle here since lp_build_swizzle_aos_n() does
          // not do what we want.
-         // Ex: value = {r0,g0,b0,a0, r1,g1,b1,a1, r2,g2,b2,a2, r3,g3,b3,a3}.
+         // Both value and result are in the color buffer's channel order.
+         // Ex: value = {b0,g0,r0,a0, b1,g1,r1,a1, b2,g2,r2,a2, b3,g3,r3,a3}.
          // aos swizzle = {2,1,0,3}  // swap red/blue
-         // shuffles = {2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15}
-         // result = {b0,g0,r0,a0, b1,g1,r1,a1, b2,g2,r2,a2, b3,g3,r3,a3}.
+         // src swizzle = {1,2,0,3}  // .gbra
+         // shuffles = {2,0,1,3, 6,4,5,7, 10,8,9,11, 14,12,13,15}
+         // result = {r0,b0,g0,a0, r1,b1,g1,a1, r2,b2,g2,a2, r3,b3,g3,a3}.
          LLVMValueRef shuffles[LP_MAX_VECTOR_WIDTH];
          for (unsigned i = 0; i < 16; i++) {
-            unsigned chan = i % 4;
+            /* the component that lane i of the result holds */
+            unsigned chan = bld->inv_swizzles[i % 4];
             /* apply src register swizzle */
             if (chan < num_components) {
                chan = src.swizzle[chan];
             } else {
                chan = src.swizzle[0];
             }
-            /* apply aos swizzle */
+            /* the lane of value that holds it */
             chan = bld->swizzles[chan];
             shuffles[i] = lp_build_const_int32(gallivm, (i & ~3) + chan);
          }
