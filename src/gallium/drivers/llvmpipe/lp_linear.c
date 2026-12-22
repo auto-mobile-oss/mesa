@@ -89,7 +89,8 @@ lp_fs_linear_run(const struct lp_rast_state *state,
    const struct lp_fragment_shader_variant_key *key = &variant->key;
    bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
                       key->cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
-   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
+   /* The shader can read past the end of the buffer, and gets zeros there. */
+   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4] = {0};
 
    LP_DBG(DEBUG_RAST, "%s\n", __func__);
 

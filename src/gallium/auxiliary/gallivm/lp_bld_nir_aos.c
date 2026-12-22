@@ -231,7 +231,7 @@ emit_store_reg(struct lp_build_nir_aos_context *bld,
 static void
 emit_load_ubo(struct lp_build_nir_aos_context *bld,
               unsigned nc,
-              LLVMValueRef offset,
+              unsigned offset,
               LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
 {
    LLVMBuilderRef builder = bld->base.gallivm->builder;
@@ -240,10 +240,8 @@ emit_load_ubo(struct lp_build_nir_aos_context *bld,
    LLVMValueRef res;
 
    res = bld->base.undef;
-   offset = LLVMBuildExtractElement(builder, offset,
-                                    lp_build_const_int32(gallivm, 0), "");
-   assert(LLVMIsConstant(offset));
-   unsigned offset_val = LLVMConstIntGetZExtValue(offset) >> 2;
+   /* consts_ptr has one ubyte for each float of the buffer. */
+   unsigned offset_val = offset >> 2;
    for (unsigned chan = 0; chan < nc; ++chan) {
       LLVMValueRef this_offset = lp_build_const_int32(gallivm,
                                                       offset_val + chan);
@@ -263,13 +261,10 @@ emit_load_ubo(struct lp_build_nir_aos_context *bld,
    if (type.length > 4) {
       LLVMValueRef shuffles[LP_MAX_VECTOR_LENGTH];
 
-      for (unsigned chan = 0; chan < nc; ++chan) {
-         shuffles[chan] =
-            lp_build_const_int32(bld->base.gallivm, chan);
-      }
-
-      for (unsigned i = nc; i < type.length; ++i) {
-         shuffles[i] = shuffles[i % nc];
+      /* Repeat a scalar in every lane, and a vector in every pixel. */
+      for (unsigned i = 0; i < type.length; ++i) {
+         shuffles[i] =
+            lp_build_const_int32(bld->base.gallivm, nc == 1 ? 0 : i % 4);
       }
 
       res = LLVMBuildShuffleVector(builder, res, bld->base.undef,
@@ -654,8 +649,11 @@ visit_load_ubo(struct lp_build_nir_aos_context *bld,
                nir_intrinsic_instr *instr,
                LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
 {
-   LLVMValueRef offset = get_src(bld, instr->src[1]);
-   emit_load_ubo(bld, instr->def.num_components, offset, result);
+   /* Not get_src(): emit_load_const() makes colors of integers.
+    * llvmpipe_nir_fn_is_linear_compat() checked that this is a constant.
+    */
+   emit_load_ubo(bld, instr->def.num_components,
+                 nir_src_as_uint(instr->src[1]), result);
 }
 
 static void

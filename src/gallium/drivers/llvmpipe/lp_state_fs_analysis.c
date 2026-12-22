@@ -242,6 +242,16 @@ llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
                return false;
 
             if (intrin->intrinsic == nir_intrinsic_load_ubo) {
+               /* The emitter reads up to four floats at a fixed offset, of the
+                * ones that lp_fs_linear_run() converts.
+                */
+               if (intrin->def.bit_size != 32 ||
+                   intrin->def.num_components > 4 ||
+                   !nir_src_is_const(intrin->src[1]) ||
+                   nir_src_as_uint(intrin->src[1]) % 4 ||
+                   nir_src_as_uint(intrin->src[1]) / 4 +
+                   intrin->def.num_components > LP_MAX_LINEAR_CONSTANTS * 4)
+                  return false;
                if (!nir_src_is_const(intrin->src[0]))
                   return false;
                nir_load_const_instr *load =
