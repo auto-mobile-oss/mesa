@@ -301,11 +301,7 @@ emit_load_const(struct lp_build_nir_aos_context *bld,
                 LLVMValueRef outval[NIR_MAX_VEC_COMPONENTS])
 {
    LLVMValueRef elems[16];
-   const int nc = instr->def.num_components;
-   bool do_swizzle = false;
-
-   if (nc == 4)
-      do_swizzle = true;
+   const unsigned nc = instr->def.num_components;
 
    /* The constant is something like {float, float, float, float}.
     * We need to convert the float values from [0,1] to ubyte in [0,255].
@@ -313,11 +309,13 @@ emit_load_const(struct lp_build_nir_aos_context *bld,
     * llvmpipe_nir_fn_is_linear_compat().
     * Also, we convert the (typically) 4-element float constant into a
     * swizzled 16-element ubyte constant (z,y,x,w, z,y,x,w, z,y,x,w, z,y,x,w)
-    * since that's what 'linear' mode operates on.
+    * since that's what 'linear' mode operates on.  Lanes without a component
+    * get the first one, which puts a scalar in every lane.
     */
    assert(bld->base.type.length <= ARRAY_SIZE(elems));
    for (unsigned i = 0; i < bld->base.type.length; i++) {
-      const unsigned j = do_swizzle ? bld->swizzles[i % nc] : i % nc;
+      const unsigned chan = bld->inv_swizzles[i % 4];
+      const unsigned j = chan < nc ? chan : 0;
       assert(instr->value[j].f32 >= 0.0f);
       assert(instr->value[j].f32 <= 1.0f);
       const unsigned u8val = float_to_ubyte(instr->value[j].f32);
