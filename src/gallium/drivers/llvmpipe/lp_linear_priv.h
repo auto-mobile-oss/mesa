@@ -52,7 +52,7 @@ struct lp_linear_sampler {
 struct lp_linear_interp {
    struct lp_linear_elem base;
 
-#if DETECT_ARCH_SSE
+#if UTIL_SSE2_INTRINSICS
    __m128i a0;
    __m128i dadx;
    __m128i dady;

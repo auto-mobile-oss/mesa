@@ -866,6 +866,9 @@ lp_setup_linear_rasterizer_supported(void)
     */
 #if DETECT_ARCH_SSE
    return util_get_cpu_caps()->has_sse2;
+#elif DETECT_ARCH_AARCH64
+   /* The SSE2 intrinsics come from sse2neon (util/u_sse.h), on NEON. */
+   return true;
 #else
    return false;
 #endif

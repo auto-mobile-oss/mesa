@@ -41,9 +41,20 @@
 #include "util/compiler.h"
 #include "util/u_debug.h"
 
+/* UTIL_SSE2_INTRINSICS: the SSE2 intrinsics are there, from the compiler on x86 and from
+ * sse2neon on aarch64 (NEON is part of the aarch64 base ISA), so the code built on them is too.
+ */
 #if DETECT_ARCH_SSE
-
 #include <emmintrin.h>
+#define UTIL_SSE2_INTRINSICS 1
+#elif DETECT_ARCH_AARCH64
+#include "util/sse2neon.h"
+#define UTIL_SSE2_INTRINSICS 1
+#else
+#define UTIL_SSE2_INTRINSICS 0
+#endif
+
+#if UTIL_SSE2_INTRINSICS
 
 
 union m128i {
@@ -585,6 +596,6 @@ util_sse2_stretch_row_8unorm(__m128i * restrict dst,
 
 
 
-#endif /* DETECT_ARCH_SSE */
+#endif /* UTIL_SSE2_INTRINSICS */
 
 #endif /* U_SSE_H_ */
