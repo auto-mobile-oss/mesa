@@ -1007,6 +1007,8 @@ rasterize_bin(struct lp_rasterizer_task *task,
    } else if (info.type & LP_RAST_FLAGS_BLIT) {
       blit_rasterize_bin(task, bin);
    } else if (task->scene->permit_linear_rasterizer &&
+            /* the linear path does not count samples or invocations */
+            !task->scene->num_active_queries &&
             !(LP_PERF & PERF_NO_RAST_LINEAR) &&
             (info.type & LP_RAST_FLAGS_RECT)) {
       lp_linear_rasterize_bin(task, bin);
