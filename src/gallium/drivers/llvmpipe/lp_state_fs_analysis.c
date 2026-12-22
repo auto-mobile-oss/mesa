@@ -45,7 +45,8 @@ is_fs_input(const nir_src *src)
 
    if (parent->type == nir_instr_type_alu) {
       const nir_alu_instr *alu = nir_instr_as_alu(parent);
-      if (alu->op == nir_op_vec2 ||
+      if (alu->op == nir_op_mov ||
+          alu->op == nir_op_vec2 ||
           alu->op == nir_op_vec3 ||
           alu->op == nir_op_vec4) {
          /* Check if any of the components come from an FS input */
@@ -215,6 +216,10 @@ llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
                                  nir_function_impl *impl,
                                  struct lp_tgsi_info *info)
 {
+   /* lp_build_nir_aos() has no control flow. */
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      return false;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
          switch (instr->type) {
@@ -275,6 +280,10 @@ llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
                if (is_fs_input(&intrin->src[1])) {
                   return false;
                }
+               /* The emitter always stores the whole vector. */
+               if (nir_intrinsic_write_mask(intrin) !=
+                   nir_component_mask(intrin->num_components))
+                  return false;
             }
             break;
          }
@@ -292,8 +301,10 @@ llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
                      //debug nir_print_shader((nir_shader *) shader, stdout);
                      return false;
                   }
-               } else if (tex->src[i].src_type == nir_tex_src_texture_handle ||
-                          tex->src[i].src_type == nir_tex_src_sampler_handle) {
+               } else {
+                  /* The linear samplers know no offset, LOD clamp, comparator
+                   * or bindless handle.
+                   */
                   return false;
                }
             }
