@@ -12,6 +12,14 @@ struct lp_linear_elem {
 };
 
 
+/* A texture coordinate in 1/256 texel at framebuffer position (x, y):
+ * (a0 + dadx * x + dady * y) * scale.
+ */
+struct lp_linear_coord {
+   float a0, dadx, dady, scale;
+};
+
+
 /* "Linear" refers to the fact we're on the linear (non-swizzled)
  * rasterization path.  Filtering mode may be either linear or
  * nearest.
@@ -43,6 +51,17 @@ struct lp_linear_sampler {
     * The index of stretched_row to receive the next stretched row.
     */
    int stretched_row_index;
+
+   /** For fetch_exact(). */
+   struct {
+      struct lp_linear_coord t;
+      int x, y;                 /* framebuffer position of the next row */
+      bool swap_rb, set_alpha;
+
+      /** Per column, the left texel and the weights of the right one. */
+      alignas(16) int32_t column[64];
+      alignas(16) uint16_t weight[64 * 4];
+   } exact;
 };
 
 /* "Linear" refers to the fact we're on the linear (non-swizzled)
@@ -144,7 +163,8 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
                        int x0, int y0, int width, int height,
                        const float (*a0)[4],
                        const float (*dadx)[4],
-                       const float (*dady)[4], bool rgba_order);
+                       const float (*dady)[4], bool rgba_order,
+                       bool exact);
 
 
 bool

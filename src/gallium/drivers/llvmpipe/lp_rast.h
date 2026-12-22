@@ -40,6 +40,7 @@
 #include "util/compiler.h"
 #include "util/u_pack_color.h"
 #include "util/u_rect.h"
+#include "gallivm/lp_bld_jit_sample.h"
 #include "lp_jit.h"
 
 
@@ -102,6 +103,15 @@ struct lp_rast_state {
     * the tile color/z/stencil data somehow
      */
    struct lp_fragment_shader_variant *variant;
+
+   /* The texture of an is_handle_copy shader, and whether the linear path
+    * can sample it.
+    */
+   struct lp_linear_texture {
+      struct lp_jit_texture tex;
+      struct lp_sampler_static_state samp;
+      bool ok;
+   } linear;
 };
 
 

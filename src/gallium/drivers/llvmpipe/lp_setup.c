@@ -55,6 +55,8 @@
 #include "lp_screen.h"
 #include "lp_state.h"
 #include "lp_jit.h"
+#include "util/u_sse.h"
+#include "lp_linear_priv.h"
 #include "frontend/sw_winsys.h"
 
 #include "draw/draw_context.h"
@@ -1042,6 +1044,123 @@ lp_setup_is_resource_referenced(const struct lp_setup_context *setup,
 }
 
 
+/*
+ * Return a descriptor of a texture copy shader, or NULL if it is not
+ * entirely inside the bound buffer or is misaligned.
+ */
+static const void *
+linear_handle_desc(const struct lp_setup_context *setup,
+                   const struct lp_linear_handle *handle, size_t size)
+{
+   if (handle->set1 >= ARRAY_SIZE(setup->constants))
+      return NULL;
+
+   /* buf->f already points buffer_offset bytes into the buffer, but lavapipe
+    * sets buffer_size to the size of the whole buffer.
+    */
+   const struct pipe_constant_buffer *cb =
+      &setup->constants[handle->set1].current;
+   const struct lp_jit_buffer *buf =
+      &setup->fs.current.jit_resources.constants[handle->set1];
+   if (!buf->num_elements || cb->buffer_offset > cb->buffer_size)
+      return NULL;
+   const uint64_t avail =
+      MIN2((uint64_t)cb->buffer_size - cb->buffer_offset,
+           (uint64_t)buf->num_elements * sizeof(float));
+   if ((uint64_t)handle->offset + size > avail)
+      return NULL;
+
+   const uint8_t *desc = (const uint8_t *)buf->f + handle->offset;
+   if ((uintptr_t)desc & (sizeof(void *) - 1))
+      return NULL;
+   return desc;
+}
+
+
+/*
+ * Copy what the linear samplers need from the descriptors of a texture copy
+ * shader.  Returns false if they can't sample like the general path.
+ */
+static bool
+read_linear_texture(const struct lp_setup_context *setup,
+                    const struct lp_fragment_shader *shader,
+                    struct lp_linear_texture *linear)
+{
+   const struct lp_sampler_matrix *matrix =
+      &llvmpipe_context(setup->pipe)->sampler_matrix;
+   const struct lp_image_descriptor *image =
+      linear_handle_desc(setup, &shader->linear_tex, sizeof *image);
+   const struct lp_sampler_descriptor *desc =
+      linear_handle_desc(setup, &shader->linear_samp, sizeof *desc);
+   if (!image || !desc)
+      return false;
+
+   const struct lp_texture_functions *functions = image->functions;
+   if (!functions || !functions->sampled ||
+       !image->texture.base || image->texture.residency ||
+       image->texture.base_offset ||
+       desc->sampler_index >= matrix->sampler_count)
+      return false;
+
+   /* memcpy, not assignment, so the padding the memcmps in the caller and
+    * in try_update_scene_state() see is stable.
+    */
+   struct lp_jit_texture *tex = &linear->tex;
+   memcpy(tex, &functions->state.dynamic_state, sizeof *tex);
+   tex->base = image->texture.base;
+   struct lp_static_texture_state *texture = &linear->samp.texture_state;
+   memcpy(texture, &functions->state.static_state, sizeof *texture);
+   struct lp_static_sampler_state *sampler = &linear->samp.sampler_state;
+   memcpy(sampler, &matrix->samplers[desc->sampler_index], sizeof *sampler);
+
+   /* On top of lp_linear_check_sampler(), reject what the linear samplers
+    * ignore but the general path honours: they sample one 2D level and layer,
+    * at the start of the image, of plain 32-bit texels, clamped to the edge.
+    * (Scaled NEAREST can still take the other texel at an exact boundary,
+    * which Vulkan's precision allows.)
+    */
+   return tex->first_level == 0 && tex->last_level == 0 &&
+          tex->mip_offsets[0] == 0 && tex->depth == 1 &&
+          tex->width && tex->height && tex->row_stride[0] &&
+          lp_linear_check_sampler(&linear->samp, &shader->info.tex[0]) &&
+          (texture->res_target == PIPE_TEXTURE_2D ||
+           texture->res_target == PIPE_TEXTURE_2D_ARRAY) &&
+          texture->level_zero_only &&
+          !texture->tiled &&
+          util_format_get_blocksize(texture->res_format) == 4 &&
+          sampler->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
+          sampler->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
+          sampler->reduction_mode == PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE &&
+          !sampler->aniso;
+}
+
+
+/*
+ * Put the texture of a texture copy shader into the rasterizer state.  On
+ * every draw, as descriptors can change without being bound again, and not on
+ * the raster threads: lavapipe draws under its queue lock, which also guards
+ * the sampler matrix.
+ */
+static void
+lp_setup_update_linear_texture(struct lp_setup_context *setup)
+{
+   struct lp_rast_state *cur = &setup->fs.current;
+   const struct lp_fragment_shader_variant *variant = cur->variant;
+
+   if (!variant || !variant->jit_linear || !variant->shader->is_handle_copy)
+      return;
+
+   struct lp_linear_texture linear;
+   memset(&linear, 0, sizeof linear);
+   linear.ok = read_linear_texture(setup, variant->shader, &linear);
+
+   if (memcmp(&linear, &cur->linear, sizeof linear) != 0) {
+      memcpy(&cur->linear, &linear, sizeof linear);
+      setup->dirty |= LP_SETUP_NEW_FS;
+   }
+}
+
+
 /**
  * Called by vbuf code when we're about to draw something.
  *
@@ -1139,6 +1258,8 @@ try_update_scene_state(struct lp_setup_context *setup)
       }
    }
 
+   lp_setup_update_linear_texture(setup);
+
    if (setup->dirty & LP_SETUP_NEW_SSBOS) {
       for (unsigned i = 0; i < ARRAY_SIZE(setup->ssbos); ++i) {
          lp_jit_buffer_from_pipe(&setup->fs.current.jit_resources.ssbos[i],
@@ -1163,14 +1284,10 @@ try_update_scene_state(struct lp_setup_context *setup)
             return false;
          }
 
-         memcpy(&stored->jit_context,
-                &setup->fs.current.jit_context,
-                sizeof setup->fs.current.jit_context);
-         memcpy(&stored->jit_resources,
-                &setup->fs.current.jit_resources,
-                sizeof setup->fs.current.jit_resources);
-
-         stored->variant = setup->fs.current.variant;
+         /* A byte copy, padding included, so the memcmp above can match
+          * it.  setup->fs.current is CALLOC'd, so its padding is zero.
+          */
+         memcpy(stored, &setup->fs.current, sizeof *stored);
 
          if (!lp_scene_add_frag_shader_reference(scene,
                                                  setup->fs.current.variant)) {

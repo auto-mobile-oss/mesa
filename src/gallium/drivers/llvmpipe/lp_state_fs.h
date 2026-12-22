@@ -175,6 +175,13 @@ struct lp_fragment_shader_variant
 };
 
 
+/** A descriptor: byte offset into constant buffer set1 (descriptor set + 1) */
+struct lp_linear_handle
+{
+   uint32_t set1, offset;
+};
+
+
 /** Subclass of pipe_shader_state */
 struct lp_fragment_shader
 {
@@ -185,6 +192,14 @@ struct lp_fragment_shader
 
    /* Analysis results */
    enum lp_fs_kind kind;
+
+   /*
+    * A linear shader that only copies a texture passed as bindless handles
+    * (lavapipe), and its image and sampler descriptors, which lp_setup.c
+    * reads on every draw.
+    */
+   bool is_handle_copy;
+   struct lp_linear_handle linear_tex, linear_samp;
 
    struct util_shader_variant_list variants;
 

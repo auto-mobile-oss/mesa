@@ -383,12 +383,163 @@ llvmpipe_nir_is_linear_compat(struct nir_shader *shader,
 
 
 /*
+ * A lavapipe texture or sampler handle is the address of a descriptor in a
+ * descriptor set, which is bound as constant buffer set + 1.  Match a handle
+ * whose place is fixed at compile time:
+ *
+ *    load_const_buf_base_addr_lvp(set + 1) [+ offset]
+ */
+static bool
+match_handle(nir_def *def, struct lp_linear_handle *handle)
+{
+   nir_scalar base = nir_get_scalar(def, 0);
+
+   handle->offset = 0;
+   if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_iadd) {
+      const nir_scalar offset = nir_scalar_chase_alu_src(base, 1);
+      base = nir_scalar_chase_alu_src(base, 0);
+      if (!nir_scalar_is_const(offset) ||
+          nir_scalar_as_uint(offset) > UINT32_MAX)
+         return false;
+      handle->offset = nir_scalar_as_uint(offset);
+   }
+
+   if (!nir_scalar_is_intrinsic(base) ||
+       nir_scalar_intrinsic_op(base) != nir_intrinsic_load_const_buf_base_addr_lvp)
+      return false;
+
+   const nir_src set1 = nir_def_as_intrinsic(base.def)->src[0];
+   if (!nir_src_is_const(set1) || nir_src_as_uint(set1) == 0 ||
+       nir_src_as_uint(set1) >= LP_MAX_TGSI_CONST_BUFFERS)
+      return false;
+   handle->set1 = nir_src_as_uint(set1);
+   return true;
+}
+
+
+/* Is src a deref of the only variable of a mode, at slot 0, with this type? */
+static bool
+is_only_var(nir_shader *nir, nir_variable_mode mode, nir_src src,
+            const struct glsl_type *type)
+{
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(src));
+
+   nir_foreach_variable_with_modes(other, nir, mode) {
+      if (other != var)
+         return false;
+   }
+   return var && var->data.mode == mode && var->type == type &&
+          !var->data.location_frac && !var->data.driver_location &&
+          !var->data.index;
+}
+
+
+/* Is def all of src, unmodified (through moves at most)? */
+static bool
+is_same_vec(nir_def *def, nir_def *src)
+{
+   if (def->num_components != src->num_components)
+      return false;
+   for (unsigned i = 0; i < def->num_components; i++) {
+      if (!nir_scalar_equal(nir_scalar_resolved(def, i),
+                            nir_get_scalar(src, i)))
+         return false;
+   }
+   return true;
+}
+
+
+/*
+ * Match the one lavapipe shader that the linear path takes, a plain copy of
+ * a texture, with no other input, output or side effect:
+ *
+ *    color = texture(sampler, texcoord);
+ *
+ * Notes in fs where its descriptors are, and the texture info that
+ * llvmpipe_nir_fn_is_linear_compat() would.
+ */
+static bool
+match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_tex_instr *tex = NULL;
+   nir_intrinsic_instr *store = NULL;
+
+   if (nir_start_block(impl) != nir_impl_last_block(impl))
+      return false;
+
+   nir_foreach_instr(instr, nir_start_block(impl)) {
+      if (instr->type == nir_instr_type_tex && !tex) {
+         tex = nir_instr_as_tex(instr);
+      } else if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (intrin->intrinsic == nir_intrinsic_store_deref && !store)
+            store = intrin;
+         else if (intrin->intrinsic != nir_intrinsic_load_deref &&
+                  intrin->intrinsic != nir_intrinsic_load_const_buf_base_addr_lvp)
+            return false;
+      } else if (instr->type != nir_instr_type_deref &&
+                 instr->type != nir_instr_type_load_const &&
+                 instr->type != nir_instr_type_alu) {
+         /* The checks below let only the handles use constants and ALU. */
+         return false;
+      }
+   }
+
+   /* The output is the texel... */
+   if (!tex || !store || nir_intrinsic_write_mask(store) != 0xf ||
+       !is_same_vec(store->src[1].ssa, &tex->def) ||
+       !is_only_var(nir, nir_var_shader_out, store->src[0], glsl_vec4_type()) ||
+       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
+      return false;
+
+   /* ... of a plain 2D lookup: no bias, lod, offset, ... */
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (tex->op != nir_texop_tex || tex->num_srcs != 3 ||
+       c < 0 || t < 0 || s < 0 ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
+       tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
+       !match_handle(tex->src[t].src.ssa, &fs->linear_tex) ||
+       !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
+      return false;
+
+   /* ... at the input, an ordinary perspective varying. */
+   const nir_scalar st = nir_scalar_resolved(tex->src[c].src.ssa, 0);
+   if (!nir_scalar_is_intrinsic(st) ||
+       nir_scalar_intrinsic_op(st) != nir_intrinsic_load_deref ||
+       !is_same_vec(tex->src[c].src.ssa, st.def) ||
+       !is_only_var(nir, nir_var_shader_in,
+                    nir_def_as_intrinsic(st.def)->src[0], glsl_vec2_type()) ||
+       nir->info.inputs_read < VARYING_BIT_VAR(0) ||
+       fs->inputs[0].interp != LP_INTERP_PERSPECTIVE)
+      return false;
+
+   fs->info.tex[0] = (struct lp_tgsi_texture_info) {
+      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0 },
+                 { .file = TGSI_FILE_INPUT, .swizzle = 1 } },
+      .target = TGSI_TEXTURE_2D,
+      .modifier = LP_BLD_TEX_MODIFIER_NONE,
+   };
+   return true;
+}
+
+
+/*
  * Analyze the given NIR fragment shader and set its shader->kind field
  * to LP_FS_KIND_x.
  */
 void
 llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
 {
+   shader->is_handle_copy = match_texture_copy(shader->base.ir.nir, shader);
+
+   if (shader->is_handle_copy) {
+      shader->kind = LP_FS_KIND_LLVM_LINEAR;
+      return;
+   }
+
    if (!shader->info.indirect_textures &&
        !shader->info.sampler_texture_units_different &&
        shader->info.num_texs <= LP_MAX_LINEAR_TEXTURES &&

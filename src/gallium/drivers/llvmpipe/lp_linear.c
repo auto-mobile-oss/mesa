@@ -84,6 +84,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
                  unsigned stride)
 {
    const struct lp_fragment_shader_variant *variant = state->variant;
+   const bool handles = variant->shader->is_handle_copy;
    const struct lp_tgsi_info *info = &variant->shader->info;
    const struct lp_fragment_shader_variant_key *key = &variant->key;
    bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
@@ -91,6 +92,12 @@ lp_fs_linear_run(const struct lp_rast_state *state,
    uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
 
    LP_DBG(DEBUG_RAST, "%s\n", __func__);
+
+   if (handles && !state->linear.ok) {
+      if (LP_DEBUG & DEBUG_LINEAR2)
+         debug_printf("  -- texture handles not linear\n");
+      goto fail;
+   }
 
    /* Require constant w in these rectangles:
     */
@@ -104,6 +111,12 @@ lp_fs_linear_run(const struct lp_rast_state *state,
    /* XXX: Per statechange:
     */
    int nr_consts = state->jit_resources.constants[0].num_elements;
+
+   /* A copy reads none, but lavapipe can leave another pipeline's push
+    * constants bound.
+    */
+   if (handles)
+      nr_consts = 0;
 
    for (int i = 0; i < nr_consts; i++){
       float val = state->jit_resources.constants[0].f[i];
@@ -183,9 +196,12 @@ lp_fs_linear_run(const struct lp_rast_state *state,
       //                       TGSI_INTERPOLATE_PERSPECTIVE);
 
       if (!lp_linear_init_sampler(&samp[i], tex_info,
+                  handles ? &state->linear.samp :
                   lp_fs_variant_key_sampler_idx(&variant->key, samp_unit),
+                  handles ? &state->linear.tex :
                   &state->jit_resources.textures[tex_unit],
-                  x, y, width, height, a0, dadx, dady, rgba_order)) {
+                  x, y, width, height, a0, dadx, dady, rgba_order,
+                  handles)) {
          if (LP_DEBUG & DEBUG_LINEAR2)
             debug_printf("  -- init_sampler(%d) failed\n", i);
          goto fail;
@@ -310,9 +326,10 @@ lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
     * variant?
     */
 
-   /* Check static sampler state.
+   /* Check static sampler state.  (For texture handles the analysis checked
+    * the texcoord, and setup checks the sampler on every draw.)
     */
-   for (unsigned i = 0; i < info->num_texs; i++) {
+   for (unsigned i = 0; !shader->is_handle_copy && i < info->num_texs; i++) {
       const struct lp_tgsi_texture_info *tex_info = &info->tex[i];
       const unsigned unit = tex_info->sampler_unit;
 

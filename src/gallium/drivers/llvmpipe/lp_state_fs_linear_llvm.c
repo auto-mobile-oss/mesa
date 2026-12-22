@@ -164,12 +164,23 @@ llvm_fragment_body(struct lp_build_context *bld,
       outputs[i] = bld->undef;
    }
 
-   nir_shader *clone = nir_shader_clone(NULL, nir);
-   lp_build_nir_aos(gallivm, clone, fs_type,
-                    rgba_order ? rgba_swizzles : bgra_swizzles,
-                    consts_ptr, inputs, outputs,
-                    &sampler->base);
-   ralloc_free(clone);
+   if (shader->is_handle_copy) {
+      /* The sampler fetches texels in the color buffer's channel order. */
+      static const struct lp_derivatives derivs = { 0 };
+      LLVMValueRef texel =
+         sampler->base.emit_fetch_texel(&sampler->base, bld, TGSI_TEXTURE_2D,
+                                        0, bld->undef, derivs,
+                                        LP_BLD_TEX_MODIFIER_NONE);
+      outputs[0] = lp_build_alloca(gallivm, bld->vec_type, "output");
+      LLVMBuildStore(builder, texel, outputs[0]);
+   } else {
+      nir_shader *clone = nir_shader_clone(NULL, nir);
+      lp_build_nir_aos(gallivm, clone, fs_type,
+                       rgba_order ? rgba_swizzles : bgra_swizzles,
+                       consts_ptr, inputs, outputs,
+                       &sampler->base);
+      ralloc_free(clone);
+   }
 
    /*
     * Blend output color
