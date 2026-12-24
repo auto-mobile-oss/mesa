@@ -3829,6 +3829,51 @@ lp_fs_get_ir_cache_key(struct lp_fragment_shader_variant *variant,
 }
 
 
+static void
+log_variant(struct lp_fragment_shader_variant *variant, bool linear_pipeline)
+{
+   const struct lp_fragment_shader_variant_key *key = &variant->key;
+   const struct pipe_rt_blend_state *rt = &key->blend.rt[0];
+   nir_shader *nir = variant->shader->base.ir.nir;
+   struct blob blob = { 0 };
+   blake3_hash hash;
+   FILE *f = lp_jitlog_begin();
+
+   if (!f)
+      return;
+   blob_init(&blob);
+   nir_serialize(&blob, nir, true);
+   _mesa_blake3_compute(blob.data, blob.size, hash);
+   blob_finish(&blob);
+   fprintf(f, "V fs%u_variant%u nir=%02x%02x%02x%02x%02x%02x kind=%s copy=%d linear_pipeline=%d jit_linear=%d "
+           "jit_linear_llvm=%d opaque=%d potentially_opaque=%d blit=%d cbufs=%d",
+           variant->shader->no, variant->no, hash[0], hash[1], hash[2], hash[3], hash[4], hash[5],
+           lp_debug_fs_kind(variant->shader->kind), variant->shader->is_handle_copy, linear_pipeline,
+           variant->jit_linear != NULL, variant->jit_linear_llvm != NULL, variant->opaque,
+           variant->potentially_opaque, variant->blit, key->nr_cbufs);
+   if (key->nr_cbufs)
+      fprintf(f, " cbuf=%s samples=%d", util_format_short_name(key->cbuf_format[0]), key->cbuf_nr_samples[0]);
+   fprintf(f, " mask=%x depth=%d stencil=%d", rt->colormask, key->depth.enabled, key->stencil[0].enabled);
+   if (key->depth.enabled || key->stencil[0].enabled)
+      fprintf(f, " zs=%s zfunc=%s zwrite=%d sfunc=%s", util_format_short_name(key->zsbuf_format),
+              util_str_func(key->depth.func, true), key->depth.writemask, util_str_func(key->stencil[0].func, true));
+   if (rt->blend_enable)
+      fprintf(f, " blend=%s(%s,%s)/%s(%s,%s)", util_str_blend_func(rt->rgb_func, true),
+              util_str_blend_factor(rt->rgb_src_factor, true), util_str_blend_factor(rt->rgb_dst_factor, true),
+              util_str_blend_func(rt->alpha_func, true), util_str_blend_factor(rt->alpha_src_factor, true),
+              util_str_blend_factor(rt->alpha_dst_factor, true));
+   else
+      fprintf(f, " blend=off");
+   fprintf(f, "\n");
+   if (variant->shader->variants_created <= 1) {
+      fprintf(f, "NIR fs%u\n", variant->shader->no);
+      nir_print_shader(nir, f);
+      fprintf(f, "ENDNIR\n");
+   }
+   lp_jitlog_end(f);
+}
+
+
 /**
  * Generate a new fragment shader variant from the shader code and
  * other state indicated by the key.
@@ -4073,6 +4118,8 @@ generate_variant(struct llvmpipe_context *lp,
        */
       lp_linear_check_variant(variant, &jit);
    }
+
+   log_variant(variant, linear_pipeline);
 
    if (needs_caching) {
       lp_disk_cache_insert_shader(screen, &cached, ir_blake3_cache_key);
