@@ -17,14 +17,15 @@
 # two solid colors from push constants, at offset 16 ("push16", "push16-bgra") and as a vec3 ("push3",
 # "push3-bgra"); not base, whose linear path gets these wrong on x86_64. New also draws the texture
 # and push16 shaders under an occlusion query that spans three render passes ("texture-query",
-# "push16-query"), and one inside a single pass ("-query-inside"; OUT_DIR/queries.jsonl). Writes OUT_DIR/results.jsonl
+# "push16-query"), and one inside a single pass ("-query-inside"; OUT_DIR/queries.jsonl). Base and new also time
+# two opaque quads with and without a clear before them (OUT_DIR/clears.jsonl). Writes OUT_DIR/results.jsonl
 # (one line per timed run, with "build", "shader" and "round") and OUT_DIR/summary.md: the median over
 # rounds of each run's median frame time, NEW against BASE and NEW-NOLINEAR, and the frames
 # (OUT_DIR/SHADER-BUILD.rgba) byte by byte against a reference drawn by llvmpipe's general path: base,
 # or new-nolinear for the push constants. Exits non-zero when a run fails, a composed frame or a query's count is wrong,
 # any byte is further from its reference than allowed (1 for texture, texture-bgra and fade, 2 for
 # scaled, 0 for the tints and the push constants), or NEW's texture or scaled time is above 0.7 x
-# NEW-NOLINEAR (it no longer takes the linear path). Needs cc, libvulkan-dev and glslangValidator.
+# NEW-NOLINEAR (it no longer takes the linear path), or NEW's clear is not dropped. Needs cc, libvulkan-dev and glslangValidator.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 base=$(cd "$1" && pwd) new=$(cd "$2" && pwd) out=$3 rounds=${4:-6}
@@ -171,6 +172,18 @@ for b in new new-nolinear new-norect; do
     echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\"}" | tee -a "$out/shapes.jsonl"
   done
 done
+# Two opaque quads over the whole target, with the usual clear and without one.
+: >"$out/clears.jsonl"
+for r in 1 2 3; do
+  for b in base new; do
+    for load in clear keep; do
+      args=("$out/push16.spv" --layers 1 --frames 100 --push --no-check --dump "$out/first-$load-$b.rgba")
+      [[ $load == clear ]] || args+=(--keep)
+      quadbench "$b" "push16-$load" "${args[@]}"
+      echo "${line%\}}, \"build\": \"$b\", \"load\": \"$load\", \"round\": $r}" | tee -a "$out/clears.jsonl"
+    done
+  done
+done
 : >"$out/queries.jsonl"
 for shader in texture push16; do
   args=("$out/$shader.spv" --frames 1 --warmup 0 --query)
@@ -240,6 +253,8 @@ for name, shader, limit in (("masks, strips", "mask-strip", 2), ("masks, indexed
 for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "push3")):
     frames += [(name, shader, 0, ("new",), "new-nolinear"),
                (f"{name}, BGRA8 target", f"{shader}-bgra", 0, ("new",), "new-nolinear")]
+frames += [("two opaque quads after a clear", "first-clear", 0, ("new",), "base"),
+           ("two opaque quads, no clear", "first-keep", 0, ("new",), "base")]
 for name, shader, limit, builds, refbuild in frames:
     ref = open(f"{sys.argv[3]}/{shader}-{refbuild}.rgba", "rb").read()
     for b in builds:
@@ -276,6 +291,18 @@ for shader in sorted({s for s, _ in shapes}):
     slow |= not ok
     lines.append(f"{'' if ok else 'FAIL: '}The {shader} frame {'takes' if ok else 'does not take'} the fast path: "
                  f"new is {ratio:.2f} x new-norect, allowed {limit:.2f}.")
+# A clear that opaque draws cover must cost next to nothing: it is dropped with the tile's other commands,
+# unless something flushes it first.
+clears = {}
+for r in map(json.loads, open(f"{sys.argv[3]}/clears.jsonl")):
+    clears.setdefault((r["build"], r["load"]), []).append(r["ms_p50"])
+clears = {k: min(v) for k, v in clears.items()}
+ratio = {b: clears[b, "clear"] / clears[b, "keep"] for b in ("base", "new")}
+ok = ratio["new"] <= 1.25
+slow |= not ok
+lines.append(f"{'' if ok else 'FAIL: '}Two opaque quads take {ratio['new']:.2f} x as long after a clear as without one "
+             f"({clears['new', 'clear']:.2f} and {clears['new', 'keep']:.2f} ms), allowed 1.25; base: {ratio['base']:.2f} x "
+             f"({clears['base', 'clear']:.2f} and {clears['base', 'keep']:.2f} ms).")
 lines += ["", "Occlusion query over three render passes, or inside one, new build:", ""]
 for q in map(json.loads, open(f"{sys.argv[3]}/queries.jsonl")):
     ok = q["samples"] == q["samples_want"]

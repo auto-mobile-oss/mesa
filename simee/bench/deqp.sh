@@ -32,6 +32,11 @@ CASE_GROUPS=(
   'dEQP-VK.api.image_clearing.core.clear_color_image.2d.optimal.single_layer.r8g8b8a8_unorm*'
   'dEQP-VK.renderpasses.renderpass1.suballocation.simple.*'
   'dEQP-VK.renderpasses.renderpass2.suballocation.simple.*'
+  'dEQP-VK.renderpasses.renderpass1.suballocation.multisample.r8g8b8a8_unorm.*'
+  'dEQP-VK.renderpasses.renderpass2.suballocation.multisample_resolve.r8g8b8a8_unorm.*'
+  'dEQP-VK.pipeline.monolithic.multisample.variable_rate.*'
+  'dEQP-VK.pipeline.monolithic.multisample.raster_samples.*'
+  'dEQP-VK.pipeline.monolithic.multisample.mixed_count.*'
 )
 
 case ${1:-} in
