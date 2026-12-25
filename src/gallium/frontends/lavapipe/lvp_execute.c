@@ -450,7 +450,10 @@ update_min_samples(struct rendering_state *state)
    }
    if (state->force_min_sample)
       state->min_samples = state->rast_samples;
-   if (state->rast_samples != state->framebuffer.samples) {
+   /* Before the first pipeline there is no rasterization sample count: keep
+    * the attachments' one, as another framebuffer would flush a clear.
+    */
+   if (state->rast_samples && state->rast_samples != state->framebuffer.samples) {
       state->framebuffer.samples = state->rast_samples;
       emit_fb_state(state);
    }

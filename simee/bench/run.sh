@@ -172,6 +172,13 @@ for b in new new-nolinear new-norect; do
     echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\"}" | tee -a "$out/shapes.jsonl"
   done
 done
+# Six shapes, which leave most of the target as it was cleared. A clear lost from a tile shows here: the
+# second frame would blend with the first.
+for b in base new; do
+  quadbench "$b" solid-few "$out/solid.spv" --width 1000 --height 1000 --scaled --instances 6 --frames 2 --warmup 0 \
+    --dump "$out/solid-few-$b.rgba"
+  echo "$b, solid-few, untimed: $line"
+done
 # Two opaque quads over the whole target, with the usual clear and without one.
 : >"$out/clears.jsonl"
 for r in 1 2 3; do
@@ -230,6 +237,7 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("tint", "tint", 0, ("new",), "base"), ("tint, BGRA8 target", "tint-bgra", 0, ("new",), "base"),
           ("constant-alpha fade", "fade", 1, ("new",), "base"),
           ("solid shapes", "solid", 0, ("new",), "new-nolinear"),
+          ("six solid shapes on the clear color", "solid-few", 0, ("new",), "base"),
           ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
           ("images", "image", 2, ("new",), "new-nolinear"),
           ("glyphs", "glyph", 0, ("new",), "new-nolinear"),
