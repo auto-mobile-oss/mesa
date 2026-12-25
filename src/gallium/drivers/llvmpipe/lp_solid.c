@@ -31,6 +31,7 @@
 
 #include "nir.h"
 
+#include "lp_stream.h"
 #include "lp_debug.h"
 #include "lp_rast.h"
 #include "lp_rast_priv.h"
@@ -465,11 +466,7 @@ solid_fill(uint8_t *dst, unsigned stride,
    uint32_t src32;
    memcpy(&src32, src, 4);
 
-   for (unsigned y = 0; y < height; y++, dst += stride) {
-      uint32_t *restrict row = (uint32_t *)dst;
-      for (unsigned x = 0; x < width; x++)
-         row[x] = src32;
-   }
+   lp_stream_fill(dst, stride, width, height, src32);
 }
 
 
