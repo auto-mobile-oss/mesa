@@ -64,6 +64,7 @@
 #define PERF_NO_DEPTH       0x40  	/* disable depth buffering entirely */
 #define PERF_NO_ALPHATEST   0x80  	/* disable alpha testing */
 #define PERF_NO_RAST_LINEAR 0x100  	/* disable linear rast */
+#define PERF_NO_SOLID       0x400  	/* run the shader on solid primitives */
 #define PERF_NO_SHADE       0x200  	/* disable fragment shaders */
 
 

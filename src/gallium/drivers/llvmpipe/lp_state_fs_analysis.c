@@ -29,6 +29,7 @@
 #include "util/u_memory.h"
 #include "util/u_math.h"
 #include "lp_debug.h"
+#include "lp_solid.h"
 #include "lp_state.h"
 #include "nir.h"
 
@@ -562,6 +563,7 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
 void
 llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
 {
+   shader->solid = lp_solid_check_shader(shader->base.ir.nir);
    shader->is_handle_copy = match_texture_copy(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {

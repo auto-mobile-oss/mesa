@@ -165,6 +165,13 @@ lp_rast_rectangle(struct lp_rasterizer_task *task,
    struct u_rect box;
    intersect_rect_and_tile(task, rect, &box);
 
+   if (rect->inputs.solid) {
+      lp_rast_solid_rect(task, &rect->inputs,
+                         task->x + box.x0, task->y + box.y0,
+                         box.x1 - box.x0 + 1, box.y1 - box.y0 + 1);
+      return;
+   }
+
    /* The interior of the rectangle (if there is one) will be
     * rasterized as full 4x4 stamps.
     *

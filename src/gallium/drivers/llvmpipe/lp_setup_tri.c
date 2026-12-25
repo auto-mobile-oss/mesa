@@ -50,6 +50,7 @@ altivec.h inclusion in -std=c++98..11 causes bool to be redefined
 #include "util/u_sse.h"
 #include "lp_perf.h"
 #include "lp_setup_context.h"
+#include "lp_solid.h"
 #include "lp_rast.h"
 #include "lp_state_fs.h"
 #include "lp_state_setup.h"
@@ -109,6 +110,7 @@ lp_setup_alloc_triangle(struct lp_scene *scene,
       return NULL;
 
    tri->inputs.stride = input_array_sz;
+   tri->inputs.solid = LP_SOLID_NO;
 
    {
       ASSERTED char *a = (char *)tri;
@@ -466,6 +468,7 @@ do_triangle_ccw(struct lp_setup_context *setup,
    tri->inputs.layer = layer;
    tri->inputs.viewport_index = viewport_index;
    tri->inputs.view_index = setup->view_index;
+   lp_setup_solid(setup, &tri->inputs, &bbox);
 
    if (0)
       lp_dump_setup_coef(&setup->setup.variant->key,
@@ -727,6 +730,7 @@ do_triangle_ccw(struct lp_setup_context *setup,
    }
 
    return lp_setup_bin_triangle(setup, tri, max_szorig,
+                                tri->inputs.solid == LP_SOLID_FILL ||
                                 check_opaque(setup, v0, v1, v2),
                                 &bbox, nr_planes, viewport_index);
 }
