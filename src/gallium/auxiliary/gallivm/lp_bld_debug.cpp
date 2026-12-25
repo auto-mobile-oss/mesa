@@ -28,6 +28,8 @@
 #include <stddef.h>
 #include <sstream>
 #include <iomanip>
+#include <mutex>
+#include <unistd.h>
 
 #include <llvm/Config/llvm-config.h>
 #include <llvm-c/Core.h>
@@ -224,6 +226,37 @@ lp_disassemble(LLVMValueRef func, const void *code)
    s = buffer.str();
    os_log_message(s.c_str());
    os_log_message("\n");
+}
+
+
+static std::mutex jitlog_mutex;
+
+extern "C" FILE *
+lp_jitlog_begin(void)
+{
+   static FILE *f = NULL;
+   static bool tried = false;
+
+   jitlog_mutex.lock();
+   if (!tried) {
+      const char *path = os_get_option("SIMEE_JITLOG");
+      tried = true;
+      if (path && *path) {
+         char name[1024];
+         snprintf(name, sizeof(name), "%s.%d", path, (int)getpid());
+         f = fopen(name, "w");
+      }
+   }
+   if (!f)
+      jitlog_mutex.unlock();
+   return f;
+}
+
+extern "C" void
+lp_jitlog_end(FILE *f)
+{
+   fflush(f);
+   jitlog_mutex.unlock();
 }
 
 
