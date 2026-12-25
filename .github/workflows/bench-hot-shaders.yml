@@ -41,3 +41,25 @@ jobs:
           path: ${{ runner.temp }}/lavapipe/dist/*
           if-no-files-found: error
           retention-days: 30
+      - name: Against the pinned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get install -y --no-install-recommends glslang-tools
+          cd "$RUNNER_TEMP"; mkdir -p new base
+          tar -xzf "$(find lavapipe/dist -name 'lavapipe-*-linux-${{ matrix.arch }}.tar.gz' | head -1)" -C new --strip-components=1
+          gh release download lavapipe-26.2.8-3 --repo auto-mobile-oss/gfxstream --pattern 'lavapipe-26.2.8-3-linux-${{ matrix.arch }}.tar.gz'
+          tar -xzf lavapipe-26.2.8-3-linux-${{ matrix.arch }}.tar.gz -C base --strip-components=1
+          rc=0; "$GITHUB_WORKSPACE/simee/bench/run.sh" base new bench || rc=$?
+          cat bench/summary.md >>"$GITHUB_STEP_SUMMARY" || true
+          lscpu | grep 'Model name'; exit "$rc"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: bench-linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/bench/*.md
+            ${{ runner.temp }}/bench/*.jsonl
+            ${{ runner.temp }}/bench/solid*.rgba
+            ${{ runner.temp }}/bench/image*.rgba
+          retention-days: 14
