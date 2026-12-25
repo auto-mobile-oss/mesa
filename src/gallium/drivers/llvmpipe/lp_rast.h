@@ -150,9 +150,11 @@ struct lp_rast_shader_inputs {
    /* An enum lp_solid.  solid: every pixel is solid_color, in the color
     * buffer's channel order.  core: only those are where the edge distance,
     * the first two channels of attribute core_attr, is within core_limit.
+    * edge: with core, and the other attribute of the two is the color.
     */
    unsigned solid:2;
    unsigned core:2;
+   unsigned edge:1;
    unsigned core_attr:8;
    uint8_t solid_color[4];
    float core_limit;            /* squared */
