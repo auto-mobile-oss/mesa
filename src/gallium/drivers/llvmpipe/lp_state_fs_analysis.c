@@ -700,6 +700,8 @@ void
 llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
 {
    shader->solid = lp_solid_check_shader(shader->base.ir.nir);
+   shader->core_input = shader->solid ?
+      lp_solid_find_core_input(shader->base.ir.nir) : -1;
    shader->is_handle_copy = match_texture_copy(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {

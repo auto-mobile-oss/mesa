@@ -172,6 +172,13 @@ lp_rast_rectangle(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (rect->inputs.core) {
+      lp_rast_core_rect(task, &rect->inputs,
+                        task->x + box.x0, task->y + box.y0,
+                        box.x1 - box.x0 + 1, box.y1 - box.y0 + 1);
+      return;
+   }
+
    if (lp_rast_try_linear(task, &rect->inputs,
                           task->x + box.x0, task->y + box.y0,
                           box.x1 - box.x0 + 1, box.y1 - box.y0 + 1))

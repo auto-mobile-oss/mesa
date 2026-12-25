@@ -330,6 +330,12 @@ lp_rast_shade_tile(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (inputs->core) {
+      lp_rast_core_rect(task, inputs, tile_x, tile_y,
+                        task->width, task->height);
+      return;
+   }
+
    if (lp_rast_try_linear(task, inputs, tile_x, tile_y,
                           task->width, task->height))
       return;
@@ -448,7 +454,8 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
    assert((x % 4) == 0);
    assert((y % 4) == 0);
 
-   if (inputs->solid) {
+   if (inputs->solid ||
+       (inputs->core && lp_rast_is_core(inputs, x, y, 4, 4))) {
       if ((x % TILE_SIZE) < task->width && (y % TILE_SIZE) < task->height)
          lp_rast_solid_mask(task, inputs, x, y, mask[0]);
       return;

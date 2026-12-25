@@ -116,6 +116,12 @@ lp_rast_linear_tile(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (inputs->core) {
+      lp_rast_core_rect(task, inputs, task->x, task->y,
+                        task->width, task->height);
+      return;
+   }
+
    const struct lp_fragment_shader_variant *variant = state->variant;
    const struct lp_scene *scene = task->scene;
 
@@ -185,6 +191,11 @@ lp_rast_linear_rect(struct lp_rasterizer_task *task,
 
    if (inputs->solid) {
       lp_rast_solid_rect(task, inputs, box.x0, box.y0, width, height);
+      return;
+   }
+
+   if (inputs->core) {
+      lp_rast_core_rect(task, inputs, box.x0, box.y0, width, height);
       return;
    }
 
