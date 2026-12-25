@@ -165,26 +165,52 @@ rect(struct lp_setup_context *setup,
 }
 
 
-/*
- * Do six vertices agree on every flat input?  Then it doesn't matter which of
- * them a rectangle takes those from.
- */
 static bool
-same_flat_inputs(const struct lp_setup_context *setup,
-                 const float (*const v[6])[4])
+same_pos(const float (*a)[4], const float (*b)[4])
 {
-   const struct lp_setup_variant_key *key = &setup->setup.variant->key;
+   return a[0][0] == b[0][0] && a[0][1] == b[0][1] &&
+          a[0][2] == b[0][2] && a[0][3] == b[0][3];
+}
 
+
+/* Are the inputs of this interpolation the same at two vertices? */
+static bool
+same_inputs(const struct lp_setup_variant_key *key, bool flat,
+            const float (*a)[4], const float (*b)[4])
+{
    for (unsigned i = 0; i < key->num_inputs; i++) {
-      if (key->inputs[i].interp != LP_INTERP_CONSTANT)
+      if ((key->inputs[i].interp == LP_INTERP_CONSTANT) != flat)
          continue;
       const unsigned slot = key->inputs[i].src_index;
       u_foreach_bit(c, key->inputs[i].usage_mask) {
-         for (unsigned j = 1; j < 6; j++) {
-            /* as bits: flat inputs can be integers */
-            if (memcmp(&v[j][slot][c], &v[0][slot][c], sizeof(float)) != 0)
-               return false;
-         }
+         /* as bits: flat inputs can be integers */
+         if (memcmp(&a[slot][c], &b[slot][c], sizeof(float)) != 0)
+            return false;
+      }
+   }
+   return true;
+}
+
+
+/*
+ * Can two triangles with flat inputs be one rectangle?  They must agree on
+ * those at all vertices, as it doesn't matter then which vertex they come from,
+ * and on the others where they share a vertex, as the rectangle has one there.
+ */
+static bool
+can_pair(const struct lp_setup_context *setup, const float (*const v[6])[4])
+{
+   const struct lp_setup_variant_key *key = &setup->setup.variant->key;
+
+   for (unsigned j = 1; j < 6; j++) {
+      if (!same_inputs(key, true, v[0], v[j]))
+         return false;
+   }
+   for (unsigned j = 3; j < 6; j++) {
+      for (unsigned k = 0; k < 3; k++) {
+         if (same_pos(v[j], v[k]) &&
+             !same_inputs(key, false, v[j], v[k]))
+            return false;
       }
    }
    return true;
@@ -195,7 +221,10 @@ same_flat_inputs(const struct lp_setup_context *setup,
 static void
 flat_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
 {
-   if (setup->permit_linear_rasterizer && same_flat_inputs(setup, v)) {
+   /* Rectangles aren't counted in c_primitives. */
+   if (setup->permit_linear_rasterizer &&
+       !llvmpipe_context(setup->pipe)->active_statistics_queries &&
+       can_pair(setup, v)) {
       rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
    } else {
       setup->triangle(setup, v[0], v[1], v[2]);

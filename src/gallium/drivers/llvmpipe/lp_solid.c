@@ -188,6 +188,10 @@ lp_setup_solid(const struct lp_setup_context *setup,
    struct lp_jit_thread_data thread_data = {0};
    lp_rast_task_init_thread_data(&thread_data, inputs);
 
+   /* As in the rasterizer's threads. */
+   const unsigned fpstate = util_fpstate_get();
+   util_fpstate_set_denorms_to_zero(fpstate);
+
    variant->jit_function[RAST_WHOLE](&state->jit_context,
                                      &state->jit_resources,
                                      0, 0,
@@ -197,6 +201,8 @@ lp_setup_solid(const struct lp_setup_context *setup,
                                      0xffff, 0,
                                      &thread_data,
                                      stride, 0, sample_stride, 0);
+
+   util_fpstate_set(fpstate);
 
    for (unsigned i = 1; i < 16; i++) {
       if (block[i / 4][i % 4] != block[0][0])

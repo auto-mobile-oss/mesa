@@ -517,6 +517,17 @@ exact_coord(const struct lp_linear_coord *coord, int x, int y)
 }
 
 
+/* Does the coordinate's min..max change it here? */
+static inline bool
+exact_is_clamped(const struct lp_linear_coord *coord, int x, int y)
+{
+   struct lp_linear_coord free = *coord;
+   free.min = -1e30f;
+   free.max = 1e30f;
+   return exact_coord(coord, x, y) != exact_coord(&free, x, y);
+}
+
+
 /* (1-w)*a + w*b on 8 x i16, w in 0..256, like lp_build_lerp_simple(). */
 static ALWAYS_INLINE __m128i
 exact_lerp_epi16(__m128i w, __m128i a, __m128i b)
@@ -695,8 +706,8 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
 
 /* Is LINEAR an unscaled copy: do all weights round to 0, and is each pixel
  * one texel from the last?  (sampler_is_nearest() allows 1/128 texel, which
- * can be 2/255 off.)  The coordinates are linear, so the ends of a row and a
- * column tell.  If so, make samp fetch those texels.
+ * can be 2/255 off.)  The coordinates are linear where they aren't clamped, so
+ * the ends of a row and a column tell.  If so, make samp fetch those texels.
  */
 static bool
 exact_is_nearest(struct lp_linear_sampler *samp,
@@ -707,6 +718,10 @@ exact_is_nearest(struct lp_linear_sampler *samp,
    const int y0 = samp->exact.y, y1 = y0 + height - 1;
    const int s0 = exact_coord(s, x0, y0);
    const int t0 = exact_coord(t, x0, y0);
+
+   if (exact_is_clamped(s, x0, y0) || exact_is_clamped(s, x1, y0) ||
+       exact_is_clamped(t, x0, y0) || exact_is_clamped(t, x0, y1))
+      return false;
 
    if ((s0 & 0xff) != 0 || (t0 & 0xff) != 0 ||
        exact_coord(s, x1, y0) - s0 != (samp->width - 1) * 256 ||
