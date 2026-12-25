@@ -197,7 +197,7 @@ struct lp_scene {
     */
    unsigned tiles_x, tiles_y;
 
-   int curr_x, curr_y;  /**< for iterating over bins */
+   int next_bin;  /**< for iterating over bins, atomic */
    mtx_t mutex;
 
    unsigned num_alloced_tiles;
