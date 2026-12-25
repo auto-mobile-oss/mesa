@@ -69,11 +69,12 @@ linear_fallback(const struct lp_rast_state *state,
 }
 
 
+/* Only on x86-64: elsewhere the generated code is faster, as finding out that
+ * all of a vector is clear or opaque takes longer than blending it.
+ */
 #if DETECT_ARCH_X86_64 && defined(__GNUC__)
 #include <immintrin.h>
-#define OVER_AVX2 1
-#endif
-
+#define LINEAR_OVER 1
 
 /* Is it src + dst * (1 - src alpha) on 8-bit RGBA? */
 static bool
@@ -127,7 +128,6 @@ over4(uint32_t *dst, __m128i s)
 }
 
 
-#ifdef OVER_AVX2
 #define TARGET_AVX2 __attribute__((target("avx2")))
 
 static ALWAYS_INLINE TARGET_AVX2 __m256i
@@ -166,19 +166,14 @@ over_row_avx2(uint32_t *restrict dst, const uint32_t *restrict src,
    }
    return x;
 }
-#endif
 
 
 static void
 over_row(uint32_t *restrict dst, const uint32_t *restrict src,
          unsigned width, bool avx2)
 {
-   unsigned x = 0;
+   unsigned x = avx2 ? over_row_avx2(dst, src, width) : 0;
 
-#ifdef OVER_AVX2
-   if (avx2)
-      x = over_row_avx2(dst, src, width);
-#endif
    for (; x + 4 <= width; x += 4)
       over4(&dst[x], _mm_loadu_si128((const __m128i *)&src[x]));
 
@@ -190,6 +185,7 @@ over_row(uint32_t *restrict dst, const uint32_t *restrict src,
       memcpy(&dst[x], d, (width - x) * 4);
    }
 }
+#endif /* LINEAR_OVER */
 
 
 /* The texels of Android's blur, or NULL. */
@@ -431,6 +427,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
       }
    }
 
+#ifdef LINEAR_OVER
    if (handles && is_over(key)) {
       const bool avx2 = util_get_cpu_caps()->has_avx2;
       uint8_t *dst = color + x * 4 + y * stride;
@@ -440,6 +437,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
                   avx2);
       return true;
    }
+#endif
 
    /* JIT function already does blending */
    jit.color0 = color + x * 4 + y * stride;
