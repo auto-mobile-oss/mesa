@@ -217,6 +217,14 @@ struct lp_fragment_shader
     */
    int linear_tint, linear_subset;
 
+   /* For is_handle_copy: linear_tint is a float, for all channels. */
+   bool linear_coverage;
+
+   /* For is_handle_copy: the texel is blended with a color, both the color
+    * and the factors uniforms in constant buffer 0 (lp_filter.h).
+    */
+   bool linear_filter;
+
    /* For is_handle_copy: all four channels are the texel's red. */
    bool linear_mask;
 

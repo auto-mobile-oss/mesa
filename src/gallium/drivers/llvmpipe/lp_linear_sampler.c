@@ -40,6 +40,7 @@
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
 #include "lp_stretch.h"
+#include "lp_filter.h"
 
 #if UTIL_SSE2_INTRINSICS
 
@@ -808,7 +809,7 @@ static ALWAYS_INLINE void
 expand_mask(uint32_t *restrict dst, const uint8_t *restrict src, int width)
 {
    for (int i = 0; i < width; i += 16) {
-      const __m128i m = _mm_load_si128((const __m128i *)&src[i]);
+      const __m128i m = _mm_loadu_si128((const __m128i *)&src[i]);
       const __m128i lo = _mm_unpacklo_epi8(m, m);
       const __m128i hi = _mm_unpackhi_epi8(m, m);
       __m128i *d = (__m128i *)&dst[i];
@@ -828,11 +829,23 @@ fetch_mask(struct lp_linear_elem *elem)
    const uint8_t *src = (const uint8_t *)samp->texture->base +
                         (size_t)(samp->t >> FIXED16_SHIFT) *
                         samp->texture->row_stride[0];
-   alignas(16) uint8_t bytes[64] = {0};
+   alignas(16) uint8_t bytes[64];
 
    if (samp->dsdx == FIXED16_ONE) {
-      memcpy(bytes, &src[samp->s >> FIXED16_SHIFT], samp->width);
+      const int s = samp->s >> FIXED16_SHIFT;
+
+      /* Read 16 at a time where the row has them: a load of bytes that
+       * smaller stores just wrote waits for the stores.
+       */
+      if (s + align(samp->width, 16) <= samp->texture->row_stride[0]) {
+         expand_mask(samp->row, &src[s], samp->width);
+         samp->t += samp->dtdy;
+         return samp->row;
+      }
+      memset(bytes, 0, sizeof bytes);
+      memcpy(bytes, &src[s], samp->width);
    } else {
+      memset(bytes, 0, sizeof bytes);
       int s = samp->s;
       for (int i = 0; i < samp->width; i++, s += samp->dsdx)
          bytes[i] = src[s >> FIXED16_SHIFT];
@@ -840,6 +853,34 @@ fetch_mask(struct lp_linear_elem *elem)
    expand_mask(samp->row, bytes, samp->width);
    samp->t += samp->dtdy;
    return samp->row;
+}
+
+
+/* The texels at 4 columns and their right neighbours, filtered, as 4 x i32.
+ * Builds the vectors in registers: loading them from an array that was just
+ * filled one by one waits for those stores.
+ */
+static ALWAYS_INLINE __m128i
+exact_mask4(const uint8_t *restrict src, const int32_t *column,
+            const uint16_t *weight)
+{
+   uint16_t pair[4];
+   for (unsigned j = 0; j < 4; j++)
+      memcpy(&pair[j], &src[column[j]], sizeof pair[j]);
+
+   __m128i p = _mm_cvtsi32_si128(pair[0]);
+   p = _mm_insert_epi16(p, pair[1], 2);
+   p = _mm_insert_epi16(p, pair[2], 4);
+   p = _mm_insert_epi16(p, pair[3], 6);
+
+   /* Each weight is there 4 times. */
+   const __m128i *w = (const __m128i *)weight;
+   const __m128i w4 =
+      _mm_packs_epi32(_mm_srli_epi64(_mm_load_si128(&w[0]), 48),
+                      _mm_srli_epi64(_mm_load_si128(&w[1]), 48));
+
+   return exact_lerp_epi16(w4, _mm_and_si128(p, _mm_set1_epi32(0xff)),
+                           _mm_srli_epi32(p, 8));
 }
 
 
@@ -859,19 +900,23 @@ exact_stretch_mask(struct lp_linear_sampler *samp, int y, int keep)
    const int slot = samp->stretched_row_y[0] == keep ? 1 : 0;
    uint8_t * restrict dst = (uint8_t *)samp->stretched_row[slot];
 
-   /* The columns are set for multiples of 4 pixels. */
-   for (int i = 0; i < samp->width; i += 4) {
-      alignas(16) uint16_t a[8] = {0}, b[8] = {0}, w[8] = {0};
-      for (unsigned j = 0; j < 4; j++) {
-         a[j] = src[column[i + j]];
-         b[j] = src[column[i + j] + 1];
-         w[j] = weight[(i + j) * 4];
+   if (samp->exact.first_column >= 0) {
+      memcpy(dst, &src[samp->exact.first_column], samp->width);
+   } else {
+      for (int i = 0; i < samp->width; i += 16) {
+         __m128i q[4];
+
+         /* The columns are set for multiples of 4 pixels. */
+         for (int j = 0; j < 4; j++) {
+            const int x = i + j * 4;
+            q[j] = x < samp->width ?
+               exact_mask4(src, &column[x], &weight[x * 4]) :
+               _mm_setzero_si128();
+         }
+         _mm_store_si128((__m128i *)&dst[i],
+                         _mm_packus_epi16(_mm_packs_epi32(q[0], q[1]),
+                                          _mm_packs_epi32(q[2], q[3])));
       }
-      const __m128i row = exact_lerp_epi16(_mm_load_si128((__m128i *)w),
-                                           _mm_load_si128((__m128i *)a),
-                                           _mm_load_si128((__m128i *)b));
-      const int32_t four = _mm_cvtsi128_si32(_mm_packus_epi16(row, row));
-      memcpy(&dst[i], &four, sizeof four);
    }
 
    samp->stretched_row_y[slot] = y;
@@ -1221,6 +1266,94 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
    tint->white = _mm_cvtsi128_si32(tint4(_mm_set1_epi32(~0),
                                          _mm_loadu_ps(tint->color)));
    tint->base.fetch = mask ? fetch_tint_mask : fetch_tint;
+   return true;
+}
+
+
+/* The shader's arithmetic, lp_filter.h, in its order, and then the general
+ * path's conversion to 8 bits.
+ */
+static ALWAYS_INLINE __m128i
+filter4(__m128i texels, const struct lp_linear_tint *tint)
+{
+   const __m128 color = _mm_loadu_ps(tint->color);
+   const __m128 constant = _mm_set1_ps(tint->constant);
+   const __m128 of_alpha = _mm_set1_ps(tint->of_alpha);
+   const __m128 of_texel = _mm_set1_ps(tint->of_texel);
+   const __m128 from_unorm = _mm_set1_ps(1.0f / 255.0f);
+   const __m128 to_unorm = _mm_set1_ps(255.0f);
+   /* as in exact_coord4() */
+   const __m128 round = _mm_set1_ps(12582912.0f);
+   const __m128i round_bits = _mm_set1_epi32(0x4b400000);
+   const __m128i zero = _mm_setzero_si128();
+   const __m128i lo = _mm_unpacklo_epi8(texels, zero);
+   const __m128i hi = _mm_unpackhi_epi8(texels, zero);
+   __m128i p[4] = {
+      _mm_unpacklo_epi16(lo, zero), _mm_unpackhi_epi16(lo, zero),
+      _mm_unpacklo_epi16(hi, zero), _mm_unpackhi_epi16(hi, zero),
+   };
+
+   for (unsigned j = 0; j < 4; j++) {
+      const __m128 t = _mm_mul_ps(_mm_cvtepi32_ps(p[j]), from_unorm);
+      const __m128 a = _mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 3, 3, 3));
+      __m128 f = _mm_mul_ps(color, _mm_add_ps(constant,
+                                              _mm_mul_ps(of_alpha, a)));
+      f = _mm_add_ps(f, _mm_mul_ps(t, of_texel));
+      f = _mm_min_ps(_mm_max_ps(f, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+      f = _mm_mul_ps(f, to_unorm);
+      p[j] = _mm_sub_epi32(_mm_castps_si128(_mm_add_ps(f, round)),
+                           round_bits);
+   }
+   return _mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
+                           _mm_packs_epi32(p[2], p[3]));
+}
+
+
+/* Much of an icon is clear. */
+static const uint32_t *
+fetch_filter(struct lp_linear_elem *elem)
+{
+   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
+   const uint32_t *texels = tint->texels->fetch(tint->texels);
+   const __m128i clear = _mm_set1_epi32(tint->clear);
+
+   for (int i = 0; i < tint->width; i += 4) {
+      const __m128i t = _mm_loadu_si128((const __m128i *)&texels[i]);
+      const __m128i is_clear = _mm_cmpeq_epi32(t, _mm_setzero_si128());
+      _mm_store_si128((__m128i *)&tint->row[i],
+                      _mm_movemask_epi8(is_clear) == 0xffff ?
+                      clear : filter4(t, tint));
+   }
+   return tint->row;
+}
+
+
+/* Returns false if a uniform is not an ordinary number, or if it would make
+ * the difference between a filtered texel and the general path's, at most
+ * 1/255, more than twice as large.
+ */
+bool
+lp_linear_init_filter(struct lp_linear_tint *tint,
+                      struct lp_linear_elem *texels, int width,
+                      const float *uniforms, bool rgba_order)
+{
+   const float *color = &uniforms[LP_FILTER_COLOR];
+   const float *factors = &uniforms[LP_FILTER_FACTORS];
+
+   tint->constant = factors[0];
+   tint->of_alpha = factors[2];
+   tint->of_texel = factors[1] + factors[3] * color[3];
+   for (unsigned i = 0; i < 4; i++) {
+      /* NaN fails too. */
+      if (!(fabsf(color[i]) <= 1024.0f && fabsf(factors[i]) <= 1024.0f &&
+            fabsf(color[i] * tint->of_alpha) + fabsf(tint->of_texel) <= 2.0f))
+         return false;
+      tint->color[rgba_order || i == 3 ? i : 2 - i] = color[i];
+   }
+   tint->texels = texels;
+   tint->width = width;
+   tint->clear = _mm_cvtsi128_si32(filter4(_mm_setzero_si128(), tint));
+   tint->base.fetch = fetch_filter;
    return true;
 }
 

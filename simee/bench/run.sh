@@ -51,7 +51,9 @@ glslangValidator -V -o "$out/stretch.spv" "$here/stretch.frag" >/dev/null
 cp "$out/image-vert.spv" "$out/stretch-vert.spv"
 glslangValidator -V -o "$out/blur-vert.spv" "$here/blur.vert" >/dev/null
 cp "$out/blur-vert.spv" "$out/mix-vert.spv"
-for s in blur mix; do glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null; done
+cp "$out/image-vert.spv" "$out/filter-vert.spv"
+glslangValidator -V -o "$out/cover-vert.spv" "$here/cover.vert" >/dev/null
+for s in blur mix filter cover; do glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null; done
 # The same quads, for quadbench --batch and --loose. The glyphs leave out those with samples on texel
 # boundaries, where two triangles and one rectangle may round to either side. Of 16 loose quads, one
 # has other texcoords in its second triangle, so it is no rectangle, and one is a sliver.
@@ -91,7 +93,7 @@ set_envs() {
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != round* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != stretch* && $shader != rows* && $shader != blur* && $shader != mix* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != round* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != stretch* && $shader != rows* && $shader != blur* && $shader != mix* && $shader != filter* && $shader != cover* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -144,20 +146,27 @@ steady() {
 for b in base new new-nolinear; do
   steady "$b" image-bgra image --instances 150 --bgra
   steady "$b" mask-bgra mask --instances 150 --mask --bgra
+  steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
   steady "$b" stretch-both stretch --instances 150 --stretch-both
   steady "$b" stretch-bgra stretch --instances 150 --stretch --bgra
   steady "$b" clamp image
   steady "$b" rows image --instances 150
   steady "$b" rows-bgra image --instances 150 --bgra
+  steady "$b" rows-mask mask --instances 150 --mask
   steady "$b" blur blur --instances 150 --blur
   steady "$b" blur-bgra blur --instances 150 --blur --bgra
   steady "$b" mix mix --instances 150 --blur
   steady "$b" mix-bgra mix --instances 150 --blur --bgra
   steady "$b" mix-full mix --instances 150 --blur-full
   steady "$b" mix-none mix --instances 150 --blur-none
+  steady "$b" filter filter --instances 150 --filter
+  steady "$b" filter-bgra filter --instances 150 --filter --bgra
+  steady "$b" filter-all filter --instances 150 --filter-all
+  steady "$b" filter-all-bgra filter --instances 150 --filter-all --bgra
+  steady "$b" cover cover --instances 150
+  steady "$b" cover-bgra cover --instances 150 --bgra
 done
 for b in new new-nolinear; do
-  steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
   # glyph-texel and glyph-red read an RGBA8 texture.
   steady "$b" glyph-texel glyph-texel --instances 4000 --nearest
   steady "$b" glyph-plain glyph-plain --instances 4000 --mask --nearest
@@ -284,16 +293,23 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear"),
           ("images scaled in y only", "rows", 2, ("new",), "new-nolinear"),
           ("images scaled in y only, BGRA8 target", "rows-bgra", 2, ("new",), "new-nolinear"),
+          ("masks scaled in y only", "rows-mask", 2, ("new",), "new-nolinear"),
           ("blur", "blur", 1, ("new",), "new-nolinear"),
           ("blur, BGRA8 target", "blur-bgra", 1, ("new",), "new-nolinear"),
           ("mix of two textures", "mix", 2, ("new",), "new-nolinear"),
           ("mix of two textures, BGRA8 target", "mix-bgra", 2, ("new",), "new-nolinear"),
           ("mix, all of the first texture", "mix-full", 1, ("new",), "new-nolinear"),
-          ("mix, all of the second texture", "mix-none", 1, ("new",), "new-nolinear")]
+          ("mix, all of the second texture", "mix-none", 1, ("new",), "new-nolinear"),
+          ("icons in one color", "filter", 2, ("new",), "new-nolinear"),
+          ("icons in one color, BGRA8 target", "filter-bgra", 2, ("new",), "new-nolinear"),
+          ("icons, all blend factors", "filter-all", 2, ("new",), "new-nolinear"),
+          ("icons, all blend factors, BGRA8 target", "filter-all-bgra", 2, ("new",), "new-nolinear"),
+          ("images times coverage", "cover", 2, ("new",), "new-nolinear"),
+          ("images times coverage, BGRA8 target", "cover-bgra", 2, ("new",), "new-nolinear")]
 # The vector widths and shortcuts of the fast path must not change a byte.
 frames += [(f"{shader}, against the release", shader, 0, ("new",), "base")
            for shader in ("scaled", "image", "image-bgra", "mask", "mask-bgra", "stretch", "stretch-both", "stretch-bgra",
-                          "clamp", "rows", "rows-bgra")]
+                          "clamp", "rows", "rows-bgra", "rows-mask", "glyph", "glyph-bgra")]
 # The shapes that become rectangles, in two steps, as the differences add up where shapes overlap: the
 # fast path against the general one, then rectangles against the triangles they are made of.
 for name, shader, limit in (("masks, strips", "mask-strip", 2), ("masks, indexed strips", "mask-strip-indexed", 2),
