@@ -35,6 +35,7 @@
 #include "util/u_sse.h"
 
 #include "lp_jit.h"
+#include "lp_rast.h"
 #include "lp_debug.h"
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
@@ -1238,6 +1239,40 @@ stretch(const float *uniforms, unsigned axis, float coord)
 }
 
 
+/* A sampler for a texture handle that is read at these texel coordinates, in
+ * 1/256 texel: of each column, up to a multiple of 4, and of each row.
+ */
+static bool
+init_texels(struct lp_linear_sampler *samp,
+            const struct lp_sampler_static_state *sampler_state,
+            const struct lp_jit_texture *texture,
+            int x0, int y0, int width, int height,
+            float texel[2][64], bool rgba_order)
+{
+   for (unsigned axis = 0; axis < 2; axis++) {
+      const int count = axis ? height : align(width, 4);
+
+      for (int i = 0; i < count; i++) {
+         /* NaN fails too. */
+         if (!(fabsf(texel[axis][i]) <= 16384.0f * 256.0f))
+            return false;
+      }
+   }
+
+   for (int i = 0; i < height; i++)
+      samp->exact.row_t[i] =
+         _mm_cvtsi128_si32(exact_round4(_mm_set1_ps(texel[1][i])));
+   samp->exact.rows = samp->exact.row_t;
+   samp->exact.x = x0;
+   samp->exact.y = y0;
+   samp->texture = texture;
+   samp->width = width;
+   init_exact(samp, NULL, texel[0], sampler_state->texture_state.format,
+              rgba_order);
+   return true;
+}
+
+
 /*
  * A sampler for a texture handle whose texcoord the stretch effect warps.
  * Works out the texel coordinate of each column and row.  a0, dadx and dady
@@ -1277,26 +1312,193 @@ lp_linear_init_stretch(struct lp_linear_sampler *samp,
 
       for (int i = 0; i < count; i++) {
          const float coord = (a0[axis] + step * (float)(start + i)) * oow;
-         const float v = (scale * stretch(uniforms, axis, coord) + offset) *
-                         (size * 256.0f);
-         /* NaN fails too. */
-         if (!(fabsf(v) <= 16384.0f * 256.0f))
-            return false;
-         texel[axis][i] = v;
+         texel[axis][i] = (scale * stretch(uniforms, axis, coord) + offset) *
+                          (size * 256.0f);
       }
    }
 
-   for (int i = 0; i < height; i++)
-      samp->exact.row_t[i] =
-         _mm_cvtsi128_si32(exact_round4(_mm_set1_ps(texel[1][i])));
-   samp->exact.rows = samp->exact.row_t;
-   samp->exact.x = x0;
-   samp->exact.y = y0;
-   samp->texture = texture;
-   samp->width = width;
-   init_exact(samp, NULL, texel[0], sampler_state->texture_state.format,
-              rgba_order);
-   return true;
+   return init_texels(samp, sampler_state, texture, x0, y0, width, height,
+                      texel, rgba_order);
+}
+
+
+/* The sums of five bytes, over 5 and rounded.  There are no ties. */
+static ALWAYS_INLINE __m128i
+fifth_epu16(__m128i sum)
+{
+   sum = _mm_add_epi16(sum, _mm_set1_epi16(2));
+   return _mm_srli_epi16(_mm_mulhi_epu16(sum, _mm_set1_epi16((short)52429)),
+                         2);
+}
+
+
+static const uint32_t *
+fetch_blur(struct lp_linear_elem *elem)
+{
+   struct lp_linear_blur *blur = (struct lp_linear_blur *)elem;
+   const __m128i zero = _mm_setzero_si128();
+   const uint32_t *rows[LP_BLUR_TAPS];
+
+   for (unsigned j = 0; j < LP_BLUR_TAPS; j++)
+      rows[j] = blur->samp[j].base.fetch(&blur->samp[j].base);
+
+   for (int i = 0; i < blur->width; i += 4) {
+      __m128i lo = zero, hi = zero;
+      for (unsigned j = 0; j < LP_BLUR_TAPS; j++) {
+         const __m128i t = _mm_load_si128((const __m128i *)&rows[j][i]);
+         lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(t, zero));
+         hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(t, zero));
+      }
+      _mm_store_si128((__m128i *)&blur->row[i],
+                      rgbx_128(_mm_packus_epi16(fifth_epu16(lo),
+                                                fifth_epu16(hi))));
+   }
+   return blur->row;
+}
+
+
+/*
+ * A pass of Android's blur, lp_blur.h.  a0, dadx and dady are those of the
+ * texcoord.  Returns NULL if it can't be done here.
+ */
+struct lp_linear_elem *
+lp_linear_init_blur(struct lp_linear_blur *blur,
+                    const struct lp_sampler_static_state *sampler_state,
+                    const struct lp_jit_texture *texture,
+                    int x0, int y0, int width, int height,
+                    float oow,
+                    const float *a0,
+                    const float *dadx,
+                    const float *dady,
+                    const float *uniforms,
+                    bool rgba_order)
+{
+   const float *matrix = &uniforms[LP_BLUR_MATRIX];
+
+   if (sampler_state->sampler_state.min_img_filter != PIPE_TEX_FILTER_LINEAR ||
+       texture->width < 2 || width > 64 || height > 64)
+      return NULL;
+
+   /* s must depend on x alone, and t on y. */
+   if (dady[0] != 0.0f || dadx[1] != 0.0f ||
+       matrix[1] != 0.0f || matrix[4] != 0.0f)
+      return NULL;
+
+   for (unsigned j = 0; j < LP_BLUR_TAPS; j++) {
+      alignas(16) float texel[2][64];
+
+      for (unsigned axis = 0; axis < 2; axis++) {
+         const int start = axis ? y0 : x0;
+         const int count = axis ? height : align(width, 4);
+         const float step = axis ? dady[1] : dadx[0];
+         const float scale = matrix[axis * 5];
+         const float offset = matrix[8 + axis];
+         const float size = axis ? texture->height : texture->width;
+         const float o = lp_blur_taps[j][axis] * uniforms[LP_BLUR_OFFSET];
+
+         for (int i = 0; i < count; i++) {
+            const float coord = (a0[axis] + step * (float)(start + i)) * oow;
+            texel[axis][i] = (scale * (coord + o) + offset) *
+                             (size * 256.0f);
+         }
+      }
+      if (!init_texels(&blur->samp[j], sampler_state, texture,
+                       x0, y0, width, height, texel, rgba_order))
+         return NULL;
+   }
+
+   blur->width = width;
+   blur->base.fetch = fetch_blur;
+   return &blur->base;
+}
+
+
+static const uint32_t *
+fetch_mix(struct lp_linear_elem *elem)
+{
+   struct lp_linear_blur *blur = (struct lp_linear_blur *)elem;
+   const uint32_t *a = blur->samp[0].base.fetch(&blur->samp[0].base);
+   const uint32_t *b = blur->samp[1].base.fetch(&blur->samp[1].base);
+   const __m128i zero = _mm_setzero_si128();
+   const __m128i half = _mm_set1_epi32(8192);
+   const __m128i w = _mm_set1_epi32(blur->mix | (16384 - blur->mix) << 16);
+
+   for (int i = 0; i < blur->width; i += 4) {
+      const __m128i ta = _mm_load_si128((const __m128i *)&a[i]);
+      const __m128i tb = _mm_load_si128((const __m128i *)&b[i]);
+      const __m128i lo = _mm_unpacklo_epi8(ta, tb);
+      const __m128i hi = _mm_unpackhi_epi8(ta, tb);
+      __m128i p[4] = {
+         _mm_unpacklo_epi8(lo, zero), _mm_unpackhi_epi8(lo, zero),
+         _mm_unpacklo_epi8(hi, zero), _mm_unpackhi_epi8(hi, zero),
+      };
+
+      for (unsigned j = 0; j < 4; j++)
+         p[j] = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(p[j], w), half),
+                               14);
+      _mm_store_si128((__m128i *)&blur->row[i],
+                      rgbx_128(_mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
+                                                _mm_packs_epi32(p[2], p[3]))));
+   }
+   return blur->row;
+}
+
+
+/*
+ * The mix at the end of Android's blur: mix of textures[0], the rest of
+ * textures[1].  a0, dadx and dady are those of the two texcoords.  Returns
+ * NULL if it can't be done here.
+ */
+struct lp_linear_elem *
+lp_linear_init_mix(struct lp_linear_blur *blur,
+                   const struct lp_linear_texture *textures[2],
+                   int x0, int y0, int width, int height,
+                   float oow,
+                   const float *a0[2],
+                   const float *dadx[2],
+                   const float *dady[2],
+                   float mix,
+                   bool rgba_order)
+{
+   if (!(mix >= 0.0f && mix <= 1.0f) || width > 64 || height > 64)
+      return NULL;
+
+   for (unsigned j = 0; j < 2; j++) {
+      const struct lp_jit_texture *texture = &textures[j]->tex;
+      const struct lp_sampler_static_state *sampler_state = &textures[j]->samp;
+      alignas(16) float texel[2][64];
+
+      if (sampler_state->sampler_state.min_img_filter !=
+          PIPE_TEX_FILTER_LINEAR || texture->width < 2 ||
+          dady[j][0] != 0.0f || dadx[j][1] != 0.0f)
+         return NULL;
+
+      for (unsigned axis = 0; axis < 2; axis++) {
+         const int start = axis ? y0 : x0;
+         const int count = axis ? height : align(width, 4);
+         const float step = axis ? dady[j][1] : dadx[j][0];
+         const float size = axis ? texture->height : texture->width;
+
+         for (int i = 0; i < count; i++)
+            texel[axis][i] = (a0[j][axis] + step * (float)(start + i)) * oow *
+                             (size * 256.0f);
+      }
+      if (!init_texels(&blur->samp[j], sampler_state, texture,
+                       x0, y0, width, height, texel, rgba_order))
+         return NULL;
+   }
+
+   /* All of one of them, as when the blur has faded in? */
+   if (mix == 0.0f || mix == 1.0f) {
+      struct lp_linear_sampler *samp = &blur->samp[mix == 0.0f];
+      samp->exact.set_alpha = true;
+      return &samp->base;
+   }
+
+   blur->width = width;
+   blur->mix = lroundf(mix * 16384.0f);
+   blur->base.fetch = fetch_mix;
+   return &blur->base;
 }
 
 

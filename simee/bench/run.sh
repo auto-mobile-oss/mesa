@@ -49,6 +49,9 @@ glslangValidator -V -o "$out/mask.spv" "$here/mask.frag" >/dev/null
 cp "$out/image-vert.spv" "$out/mask-vert.spv"
 glslangValidator -V -o "$out/stretch.spv" "$here/stretch.frag" >/dev/null
 cp "$out/image-vert.spv" "$out/stretch-vert.spv"
+glslangValidator -V -o "$out/blur-vert.spv" "$here/blur.vert" >/dev/null
+cp "$out/blur-vert.spv" "$out/mix-vert.spv"
+for s in blur mix; do glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null; done
 # The same quads, for quadbench --batch and --loose. The glyphs leave out those with samples on texel
 # boundaries, where two triangles and one rectangle may round to either side. Of 16 loose quads, one
 # has other texcoords in its second triangle, so it is no rectangle, and one is a sliver.
@@ -88,7 +91,7 @@ set_envs() {
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != round* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != stretch* && $shader != rows* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != round* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != stretch* && $shader != rows* && $shader != blur* && $shader != mix* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -146,6 +149,12 @@ for b in base new new-nolinear; do
   steady "$b" clamp image
   steady "$b" rows image --instances 150
   steady "$b" rows-bgra image --instances 150 --bgra
+  steady "$b" blur blur --instances 150 --blur
+  steady "$b" blur-bgra blur --instances 150 --blur --bgra
+  steady "$b" mix mix --instances 150 --blur
+  steady "$b" mix-bgra mix --instances 150 --blur --bgra
+  steady "$b" mix-full mix --instances 150 --blur-full
+  steady "$b" mix-none mix --instances 150 --blur-none
 done
 for b in new new-nolinear; do
   steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
@@ -274,7 +283,13 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("clamped 2:1 image", "clamp", 2, ("new",), "new-nolinear"),
           ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear"),
           ("images scaled in y only", "rows", 2, ("new",), "new-nolinear"),
-          ("images scaled in y only, BGRA8 target", "rows-bgra", 2, ("new",), "new-nolinear")]
+          ("images scaled in y only, BGRA8 target", "rows-bgra", 2, ("new",), "new-nolinear"),
+          ("blur", "blur", 1, ("new",), "new-nolinear"),
+          ("blur, BGRA8 target", "blur-bgra", 1, ("new",), "new-nolinear"),
+          ("mix of two textures", "mix", 2, ("new",), "new-nolinear"),
+          ("mix of two textures, BGRA8 target", "mix-bgra", 2, ("new",), "new-nolinear"),
+          ("mix, all of the first texture", "mix-full", 1, ("new",), "new-nolinear"),
+          ("mix, all of the second texture", "mix-none", 1, ("new",), "new-nolinear")]
 # The vector widths and shortcuts of the fast path must not change a byte.
 frames += [(f"{shader}, against the release", shader, 0, ("new",), "base")
            for shader in ("scaled", "image", "image-bgra", "mask", "mask-bgra", "stretch", "stretch-both", "stretch-bgra",

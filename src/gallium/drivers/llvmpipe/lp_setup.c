@@ -1084,14 +1084,16 @@ linear_handle_desc(const struct lp_setup_context *setup,
 static bool
 read_linear_texture(const struct lp_setup_context *setup,
                     const struct lp_fragment_shader *shader,
+                    const struct lp_linear_handle *tex_handle,
+                    const struct lp_linear_handle *samp_handle,
                     struct lp_linear_texture *linear)
 {
    const struct lp_sampler_matrix *matrix =
       &llvmpipe_context(setup->pipe)->sampler_matrix;
    const struct lp_image_descriptor *image =
-      linear_handle_desc(setup, &shader->linear_tex, sizeof *image);
+      linear_handle_desc(setup, tex_handle, sizeof *image);
    const struct lp_sampler_descriptor *desc =
-      linear_handle_desc(setup, &shader->linear_samp, sizeof *desc);
+      linear_handle_desc(setup, samp_handle, sizeof *desc);
    if (!image || !desc)
       return false;
 
@@ -1153,10 +1155,25 @@ lp_setup_update_linear_texture(struct lp_setup_context *setup)
 
    struct lp_linear_texture linear;
    memset(&linear, 0, sizeof linear);
-   linear.ok = read_linear_texture(setup, variant->shader, &linear);
+   linear.ok = read_linear_texture(setup, variant->shader,
+                                   &variant->shader->linear_tex,
+                                   &variant->shader->linear_samp, &linear);
 
    if (memcmp(&linear, &cur->linear, sizeof linear) != 0) {
       memcpy(&cur->linear, &linear, sizeof linear);
+      setup->dirty |= LP_SETUP_NEW_FS;
+   }
+
+   if (!variant->shader->linear_mix)
+      return;
+
+   memset(&linear, 0, sizeof linear);
+   linear.ok = read_linear_texture(setup, variant->shader,
+                                   &variant->shader->linear_tex2,
+                                   &variant->shader->linear_samp2, &linear);
+
+   if (memcmp(&linear, &cur->linear2, sizeof linear) != 0) {
+      memcpy(&cur->linear2, &linear, sizeof linear);
       setup->dirty |= LP_SETUP_NEW_FS;
    }
 }

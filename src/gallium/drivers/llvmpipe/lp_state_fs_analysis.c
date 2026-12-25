@@ -32,6 +32,7 @@
 #include "lp_solid.h"
 #include "lp_state.h"
 #include "lp_stretch.h"
+#include "lp_blur.h"
 #include "nir.h"
 
 /*
@@ -613,7 +614,8 @@ match_store(nir_shader *nir, const nir_intrinsic_instr *store)
  * the descriptors are.  Returns the texcoord, or NULL.
  */
 static nir_def *
-match_lookup(const nir_tex_instr *tex, struct lp_fragment_shader *fs)
+match_lookup(const nir_tex_instr *tex, struct lp_linear_handle *tex_handle,
+             struct lp_linear_handle *samp_handle)
 {
    const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
@@ -624,8 +626,8 @@ match_lookup(const nir_tex_instr *tex, struct lp_fragment_shader *fs)
        c < 0 || t < 0 || s < 0 || tex->def.num_components != 4 ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
        tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
-       !match_handle(tex->src[t].src.ssa, &fs->linear_tex) ||
-       !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
+       !match_handle(tex->src[t].src.ssa, tex_handle) ||
+       !match_handle(tex->src[s].src.ssa, samp_handle))
       return NULL;
    return tex->src[c].src.ssa;
 }
@@ -699,7 +701,8 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
       return false;
 
    /* ... of a 2D lookup with no lod, offset, ... */
-   nir_def *texcoord = match_lookup(tex, fs);
+   nir_def *texcoord =
+      match_lookup(tex, &fs->linear_tex, &fs->linear_samp);
    if (!texcoord)
       return false;
 
@@ -729,6 +732,7 @@ enum {
    EXPR_CONST = nir_num_opcodes,        /* value: the bits */
    EXPR_UNIFORM,                        /* value: byte offset in buffer 0 */
    EXPR_INPUT,                          /* value: input * 4 + component */
+   EXPR_TEXEL,                          /* value: lookup * 4 + channel */
 };
 
 struct exprs {
@@ -742,9 +746,10 @@ struct exprs {
    uint16_t (*defs)[4];                 /* per nir_def index */
    const nir_def *regs[8];              /* the decl_regs; defs has the values */
    unsigned num_regs;
-   nir_tex_instr *tex;
+   nir_tex_instr *tex[LP_BLUR_TAPS];
+   unsigned num_tex;
    nir_intrinsic_instr *store;
-   int input;                           /* the one read, or -1 */
+   unsigned inputs;                     /* mask of the ones read */
 };
 
 
@@ -823,10 +828,9 @@ intrinsic_exprs(struct exprs *x, nir_intrinsic_instr *intrin)
          unsigned comp;
          if (!match_input(x->fs, nir_get_scalar(&intrin->def, c),
                           glsl_vec2_type(), LP_INTERP_PERSPECTIVE,
-                          &input, &comp) ||
-             (x->input >= 0 && x->input != input))
+                          &input, &comp) || input >= 32)
             return false;
-         x->input = input;
+         x->inputs |= 1u << input;
          def[c] = expr(x, EXPR_INPUT, input * 4 + comp, 0, 0, 0);
       }
       return true;
@@ -944,11 +948,17 @@ cf_list_exprs(struct exprs *x, struct exec_list *list)
             x->defs[phi->def.index][0] = select_expr(x, cond, src[0], src[1]);
             break;
          }
-         case nir_instr_type_tex:
-            if (x->tex)
+         case nir_instr_type_tex: {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (x->num_tex >= ARRAY_SIZE(x->tex) ||
+                tex->def.num_components != 4)
                return false;
-            x->tex = nir_instr_as_tex(instr);
+            for (unsigned c = 0; c < 4; c++)
+               x->defs[tex->def.index][c] =
+                  expr(x, EXPR_TEXEL, x->num_tex * 4 + c, 0, 0, 0);
+            x->tex[x->num_tex++] = tex;
             break;
+         }
          case nir_instr_type_intrinsic:
             if (!intrinsic_exprs(x, nir_instr_as_intrinsic(instr)))
                return false;
@@ -963,9 +973,53 @@ cf_list_exprs(struct exprs *x, struct exec_list *list)
 }
 
 
+static void
+free_exprs(struct exprs *x)
+{
+   FREE(x->defs);
+   FREE(x);
+}
+
+
+/* The expressions of a whole shader, or NULL if they don't cover it. */
+static struct exprs *
+shader_exprs(nir_function_impl *impl, const struct lp_fragment_shader *fs)
+{
+   struct exprs *x = CALLOC_STRUCT(exprs);
+   if (!x)
+      return NULL;
+   x->defs = CALLOC(impl->ssa_alloc, sizeof *x->defs);
+   x->count = 1;
+   x->fs = fs;
+   if (!x->defs || !cf_list_exprs(x, &impl->body)) {
+      free_exprs(x);
+      return NULL;
+   }
+   return x;
+}
+
+
+/* A row of a 3x3 matrix, uniforms whose columns are four floats apart, times
+ * (v, 1).
+ */
+static unsigned
+matrix_expr(struct exprs *x, unsigned matrix, unsigned row,
+            const unsigned v[2])
+{
+   unsigned sum = expr(x, EXPR_UNIFORM, (matrix + 8 + row) * 4, 0, 0, 0);
+
+   for (int j = 1; j >= 0; j--) {
+      const unsigned m =
+         expr(x, EXPR_UNIFORM, (matrix + j * 4 + row) * 4, 0, 0, 0);
+      sum = expr(x, nir_op_ffma_weak, 0, m, v[j], sum);
+   }
+   return sum;
+}
+
+
 /* What lp_stretch.h describes, for one axis. */
 static unsigned
-stretch_expr(struct exprs *x, unsigned axis)
+stretch_expr(struct exprs *x, unsigned input, unsigned axis)
 {
 #define ADD(a, b) expr(x, nir_op_fadd, 0, a, b, 0)
 #define MUL(a, b) expr(x, nir_op_fmul, 0, a, b, 0)
@@ -981,7 +1035,7 @@ stretch_expr(struct exprs *x, unsigned axis)
    const unsigned amount = UNIFORM(LP_STRETCH_AMOUNT + axis);
    const unsigned size = UNIFORM(LP_STRETCH_SIZE + axis);
    const unsigned k = UNIFORM(LP_STRETCH_K);
-   const unsigned p = ADD(expr(x, EXPR_INPUT, x->input * 4 + axis, 0, 0, 0),
+   const unsigned p = ADD(expr(x, EXPR_INPUT, input * 4 + axis, 0, 0, 0),
                           UNIFORM(LP_STRETCH_SCROLL + axis));
    const unsigned end = ADD(size, NEG(distance));
    unsigned side[2];
@@ -1024,36 +1078,27 @@ match_texture_stretch(nir_shader *nir, struct lp_fragment_shader *fs)
        nir->info.fs.uses_discard || nir->info.writes_memory)
       return false;
 
-   struct exprs *x = CALLOC_STRUCT(exprs);
+   struct exprs *x = shader_exprs(impl, fs);
    if (!x)
       return false;
-   x->defs = CALLOC(impl->ssa_alloc, sizeof *x->defs);
-   x->count = 1;
-   x->fs = fs;
-   x->input = -1;
 
    bool ok = false;
    nir_def *texcoord;
    const nir_block *last = nir_impl_last_block(impl);
+   const unsigned input = ffs(x->inputs) - 1;
 
-   if (x->defs && cf_list_exprs(x, &impl->body) &&
-       x->input >= 0 && x->tex && x->store &&
-       x->tex->instr.block == last && x->store->instr.block == last &&
+   if (util_bitcount(x->inputs) == 1 && x->num_tex == 1 && x->store &&
+       x->tex[0]->instr.block == last && x->store->instr.block == last &&
        match_store(nir, x->store) &&
-       is_same_vec(x->store->src[1].ssa, &x->tex->def) &&
-       (texcoord = match_lookup(x->tex, fs))) {
-      const unsigned warped[2] = { stretch_expr(x, 0), stretch_expr(x, 1) };
+       is_same_vec(x->store->src[1].ssa, &x->tex[0]->def) &&
+       (texcoord = match_lookup(x->tex[0], &fs->linear_tex,
+                                &fs->linear_samp))) {
+      const unsigned warped[2] = { stretch_expr(x, input, 0),
+                                   stretch_expr(x, input, 1) };
 
       ok = true;
       for (unsigned i = 0; i < 2; i++) {
-         unsigned sum = expr(x, EXPR_UNIFORM,
-                             (LP_STRETCH_MATRIX + 8 + i) * 4, 0, 0, 0);
-         for (int j = 1; j >= 0; j--) {
-            const unsigned m =
-               expr(x, EXPR_UNIFORM,
-                    (LP_STRETCH_MATRIX + j * 4 + i) * 4, 0, 0, 0);
-            sum = expr(x, nir_op_ffma_weak, 0, m, warped[j], sum);
-         }
+         const unsigned sum = matrix_expr(x, LP_STRETCH_MATRIX, i, warped);
          ok &= sum && sum == x->defs[texcoord->index][i];
       }
    }
@@ -1063,10 +1108,168 @@ match_texture_stretch(nir_shader *nir, struct lp_fragment_shader *fs)
       fs->linear_subset = -1;
       fs->linear_mask = false;
       fs->linear_stretch = true;
-      set_copy_info(fs, x->input);
+      set_copy_info(fs, input);
    }
-   FREE(x->defs);
-   FREE(x);
+   free_exprs(x);
+   return ok;
+}
+
+
+/* The texcoord of one read of the blur, lp_blur.h, for one axis. */
+static unsigned
+blur_coord_expr(struct exprs *x, unsigned input, unsigned tap, unsigned axis)
+{
+   const unsigned o = expr(x, EXPR_UNIFORM, LP_BLUR_OFFSET * 4, 0, 0, 0);
+   unsigned p[2];
+
+   for (unsigned i = 0; i < 2; i++) {
+      p[i] = expr(x, EXPR_INPUT, input * 4 + i, 0, 0, 0);
+      if (lp_blur_taps[tap][i])
+         p[i] = expr(x, nir_op_fadd, 0, p[i],
+                     lp_blur_taps[tap][i] > 0 ? o :
+                     expr(x, nir_op_fneg, 0, o, 0, 0), 0);
+   }
+   return matrix_expr(x, LP_BLUR_MATRIX, axis, p);
+}
+
+
+/* Do the lookups and the color match a pass of the blur? */
+static bool
+match_blur_pass(struct exprs *x, const uint16_t *color,
+                struct lp_fragment_shader *fs)
+{
+   if (util_bitcount(x->inputs) != 1 || x->num_tex != LP_BLUR_TAPS)
+      return false;
+
+   const unsigned input = ffs(x->inputs) - 1;
+
+   for (unsigned i = 0; i < LP_BLUR_TAPS; i++) {
+      struct lp_linear_handle tex, samp;
+      const nir_def *texcoord = match_lookup(x->tex[i], &tex, &samp);
+      if (!texcoord)
+         return false;
+      if (i == 0) {
+         fs->linear_tex = tex;
+         fs->linear_samp = samp;
+      } else if (tex.set1 != fs->linear_tex.set1 ||
+                 tex.offset != fs->linear_tex.offset ||
+                 samp.set1 != fs->linear_samp.set1 ||
+                 samp.offset != fs->linear_samp.offset) {
+         return false;
+      }
+      for (unsigned axis = 0; axis < 2; axis++) {
+         const unsigned want = blur_coord_expr(x, input, i, axis);
+         if (!want || want != x->defs[texcoord->index][axis])
+            return false;
+      }
+   }
+
+   for (unsigned c = 0; c < 3; c++) {
+      unsigned sum = expr(x, EXPR_TEXEL, c, 0, 0, 0);
+      for (unsigned i = 1; i < LP_BLUR_TAPS; i++)
+         sum = expr(x, nir_op_fadd, 0, sum,
+                    expr(x, EXPR_TEXEL, i * 4 + c, 0, 0, 0), 0);
+      sum = expr(x, nir_op_fmul, 0, sum,
+                 expr(x, EXPR_CONST, fui(0.2f), 0, 0, 0), 0);
+      if (!sum || sum != color[c])
+         return false;
+   }
+
+   fs->linear_blur = true;
+   set_copy_info(fs, input);
+   return true;
+}
+
+
+/* Do they match the draw that mixes the blurred and the sharp texture? */
+static bool
+match_blur_mix(struct exprs *x, const uint16_t *color,
+               struct lp_fragment_shader *fs)
+{
+   if (x->num_tex != 2)
+      return false;
+
+   const unsigned mix = expr(x, EXPR_UNIFORM, LP_BLUR_MIX * 4, 0, 0, 0);
+   const unsigned rest =
+      expr(x, nir_op_fadd, 0, expr(x, EXPR_CONST, fui(1.0f), 0, 0, 0),
+           expr(x, nir_op_fneg, 0, mix, 0, 0), 0);
+   int coord[2];
+
+   /* The lookups can come in either order. */
+   unsigned blurred;
+   for (blurred = 0; blurred < 2; blurred++) {
+      unsigned c;
+      for (c = 0; c < 3; c++) {
+         const unsigned want =
+            expr(x, nir_op_fadd, 0,
+                 expr(x, nir_op_fmul, 0, mix,
+                      expr(x, EXPR_TEXEL, blurred * 4 + c, 0, 0, 0), 0),
+                 expr(x, nir_op_fmul, 0, rest,
+                      expr(x, EXPR_TEXEL, !blurred * 4 + c, 0, 0, 0), 0), 0);
+         if (!want || want != color[c])
+            break;
+      }
+      if (c == 3)
+         break;
+   }
+   if (blurred == 2)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      const nir_def *texcoord =
+         match_lookup(x->tex[i ? !blurred : blurred],
+                      i ? &fs->linear_tex2 : &fs->linear_tex,
+                      i ? &fs->linear_samp2 : &fs->linear_samp);
+      if (!texcoord)
+         return false;
+
+      const unsigned s = x->defs[texcoord->index][0];
+      if (!s || x->e[s].op != EXPR_INPUT || (x->e[s].value & 3) != 0)
+         return false;
+      coord[i] = x->e[s].value / 4;
+      if (x->defs[texcoord->index][1] !=
+          expr(x, EXPR_INPUT, x->e[s].value + 1, 0, 0, 0))
+         return false;
+   }
+
+   fs->linear_mix = true;
+   fs->linear_coord2 = coord[1];
+   set_copy_info(fs, coord[0]);
+   return true;
+}
+
+
+/*
+ * Match the shaders of Android's background blur.
+ */
+static bool
+match_texture_blur(nir_shader *nir, struct lp_fragment_shader *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   if (nir_start_block(impl) != nir_impl_last_block(impl) ||
+       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0) ||
+       nir->info.fs.uses_discard || nir->info.writes_memory)
+      return false;
+
+   struct exprs *x = shader_exprs(impl, fs);
+   if (!x)
+      return false;
+
+   bool ok = false;
+   if (x->store && match_store(nir, x->store)) {
+      const uint16_t *color = x->defs[x->store->src[1].ssa->index];
+      const unsigned one = expr(x, EXPR_CONST, fui(1.0f), 0, 0, 0);
+      ok = one && color[3] == one &&
+           (match_blur_pass(x, color, fs) || match_blur_mix(x, color, fs));
+   }
+
+   if (ok) {
+      fs->linear_tint = -1;
+      fs->linear_subset = -1;
+      fs->linear_mask = false;
+   }
+   free_exprs(x);
    return ok;
 }
 
@@ -1083,7 +1286,8 @@ llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
       lp_solid_find_core_input(shader->base.ir.nir) : -1;
    shader->is_handle_copy =
       match_texture_copy(shader->base.ir.nir, shader) ||
-      match_texture_stretch(shader->base.ir.nir, shader);
+      match_texture_stretch(shader->base.ir.nir, shader) ||
+      match_texture_blur(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {
       shader->kind = LP_FS_KIND_LLVM_LINEAR;
