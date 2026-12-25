@@ -225,6 +225,13 @@ struct lp_fragment_shader
     */
    bool linear_stretch;
 
+   /* For is_handle_copy: a shader of Android's blur (lp_blur.h).  The mix
+    * reads a second texture, the sharp one, at a texcoord of its own.
+    */
+   bool linear_blur, linear_mix;
+   struct lp_linear_handle linear_tex2, linear_samp2;
+   int linear_coord2;
+
    struct util_shader_variant_list variants;
 
    struct draw_fragment_shader *draw_data;

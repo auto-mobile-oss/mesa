@@ -2,6 +2,10 @@
 #ifndef LP_LINEAR_PRIV_H
 #define LP_LINEAR_PRIV_H
 
+#include "lp_blur.h"
+
+struct lp_linear_texture;
+
 struct lp_linear_elem;
 
 typedef const uint32_t *(*lp_linear_func)(struct lp_linear_elem *base);
@@ -106,6 +110,17 @@ struct lp_linear_tint {
 };
 
 
+/* The average of five elements, or a mix of two, with an alpha of one. */
+struct lp_linear_blur {
+   struct lp_linear_elem base;
+   int width;
+   int mix;                     /* of samp[0], in 1/16384 */
+
+   struct lp_linear_sampler samp[LP_BLUR_TAPS];
+   alignas(16) uint32_t row[64];
+};
+
+
 /* Check for a sampler variant which matches our fetch_row
  * implementation - normalized texcoords, single mipmap with
  * nearest filtering.
@@ -200,6 +215,29 @@ lp_linear_init_stretch(struct lp_linear_sampler *samp,
                        const float *dady,
                        const float *uniforms,
                        bool rgba_order);
+
+struct lp_linear_elem *
+lp_linear_init_blur(struct lp_linear_blur *blur,
+                    const struct lp_sampler_static_state *sampler_state,
+                    const struct lp_jit_texture *texture,
+                    int x0, int y0, int width, int height,
+                    float oow,
+                    const float *a0,
+                    const float *dadx,
+                    const float *dady,
+                    const float *uniforms,
+                    bool rgba_order);
+
+struct lp_linear_elem *
+lp_linear_init_mix(struct lp_linear_blur *blur,
+                   const struct lp_linear_texture *textures[2],
+                   int x0, int y0, int width, int height,
+                   float oow,
+                   const float *a0[2],
+                   const float *dadx[2],
+                   const float *dady[2],
+                   float mix,
+                   bool rgba_order);
 
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,

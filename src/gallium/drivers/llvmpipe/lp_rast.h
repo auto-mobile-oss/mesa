@@ -112,6 +112,9 @@ struct lp_rast_state {
       struct lp_sampler_static_state samp;
       bool ok;
    } linear;
+
+   /* The second texture of a linear_mix shader. */
+   struct lp_linear_texture linear2;
 };
 
 

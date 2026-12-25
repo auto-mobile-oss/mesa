@@ -18,7 +18,8 @@
 // --push gives the fragment shader 8 floats of push constants, each a different k / 255 (PUSH below);
 // alpha is the last (use it with --no-check, for a fragment shader that ignores the textures).
 // --stretch gives it the uniforms of Android's stretch effect instead, pulled in y only as a list is, and
-// --stretch-both pulls x from its start and y from its end.
+// --stretch-both pulls x from its start and y from its end; --blur gives it those of blur.frag and
+// mix.frag, with hash noise in the second texture (binding 2), and --blur-full mixes all of the first.
 // --query draws the render pass QUERY_PASSES times in a frame, inside one occlusion query, with a
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
@@ -141,12 +142,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, blur = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
     int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
@@ -156,6 +157,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--push")) push = 1;
         else if (!strcmp(argv[i], "--stretch")) push = stretch = 1;
         else if (!strcmp(argv[i], "--stretch-both")) push = 1, stretch = 2;
+        else if (!strcmp(argv[i], "--blur")) push = blur = 1;
+        else if (!strcmp(argv[i], "--blur-full")) push = 1, blur = 2;
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
@@ -278,6 +281,11 @@ int main(int argc, char** argv) {
     const uint8_t overlay[4] = {64, 96, 32, 128};
     uint32_t* opix = malloc(texels * 4);
     for (size_t i = 0; i < texels; i++) memcpy(&opix[i], overlay, 4);
+    for (uint32_t i = 0; blur && i < texels; i++) {
+        uint32_t h = (i ^ (i >> 15)) * 0x2c1b3c6du;
+        h = (h ^ (h >> 12)) * 0x297a2d39u;
+        opix[i] = 0xff000000u | ((h ^ (h >> 15)) & 0xffffffu);
+    }
     VkDeviceMemory ostaging_mem;
     VkBuffer ostaging = host_buffer(texels * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, opix, &ostaging_mem);
     free(opix);
@@ -323,14 +331,15 @@ int main(int argc, char** argv) {
     VkSampler sampler;
     CHECK(vkCreateSampler(dev, &sci, NULL, &sampler));
 
-    VkDescriptorSetLayoutBinding binds[2] = {
+    VkDescriptorSetLayoutBinding binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}};
     VkDescriptorSetLayoutCreateInfo dslci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                                             .bindingCount = 2, .pBindings = binds};
+                                             .bindingCount = blur ? 3 : 2, .pBindings = binds};
     VkDescriptorSetLayout dsl;
     CHECK(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl));
-    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
     VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2,
                                        .poolSizeCount = 2, .pPoolSizes = sizes};
     VkDescriptorPool pool;
@@ -343,12 +352,15 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 2; i++) {
         VkDescriptorImageInfo dii = {sampler, views[i == 0 ? 0 : 2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkDescriptorBufferInfo dbi = {ubuf, 0, sizeof u};
-        VkWriteDescriptorSet writes[2] = {
+        VkDescriptorImageInfo dii2 = {sampler, views[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet writes[3] = {
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[i], .dstBinding = 0, .descriptorCount = 1,
              .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
             {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[i], .dstBinding = 1, .descriptorCount = 1,
-             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi}};
-        vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
+             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &dbi},
+            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[i], .dstBinding = 2, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii2}};
+        vkUpdateDescriptorSets(dev, blur ? 3 : 2, writes, 0, NULL);
     }
 
     VkAttachmentDescription att = {.format = target_format, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -378,8 +390,11 @@ int main(int argc, char** argv) {
                          [21] = 1 / reach, [22] = 1 / reach, [23] = pulled - reach, [24] = pulled - reach,
                          [25] = 0.01f, [26] = 0.02f, [27] = 0, [28] = amount, [29] = 1, [30] = 1, [31] = 0.7f};
     if (stretch == 2) STRETCH[27] = amount, STRETCH[28] = -amount;
-    const void* push_data = stretch ? STRETCH : PUSH;
-    const uint32_t push_size = stretch ? sizeof STRETCH : sizeof PUSH;
+    // blur.frag and mix.frag name these.
+    const float BLUR[32] = {[4] = 0.9f, [9] = 1.1f, [12] = 0.02f, [13] = -0.03f, [14] = 1, [16] = 0.0031f,
+                            [28] = blur == 2 ? 1 : 0.35f};
+    const void* push_data = blur ? BLUR : stretch ? STRETCH : PUSH;
+    const uint32_t push_size = blur ? sizeof BLUR : stretch ? sizeof STRETCH : sizeof PUSH;
     const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                        .pSetLayouts = &dsl, .pushConstantRangeCount = push ? 1 : 0,

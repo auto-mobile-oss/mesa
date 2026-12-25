@@ -69,6 +69,41 @@ linear_fallback(const struct lp_rast_state *state,
 }
 
 
+/* The texels of Android's blur, or NULL. */
+static struct lp_linear_elem *
+init_blur(const struct lp_rast_state *state, struct lp_linear_blur *blur,
+          int x, int y, int width, int height, float oow,
+          const float (*a0)[4], const float (*dadx)[4],
+          const float (*dady)[4], bool rgba_order)
+{
+   const struct lp_fragment_shader *shader = state->variant->shader;
+   const struct lp_jit_buffer *uniforms = &state->jit_resources.constants[0];
+   const unsigned input = shader->info.tex[0].coord[0].u.index + 1;
+
+   if (shader->linear_blur) {
+      if (uniforms->num_elements < LP_BLUR_NUM_UNIFORMS)
+         return NULL;
+      return lp_linear_init_blur(blur, &state->linear.samp,
+                                 &state->linear.tex, x, y, width, height, oow,
+                                 a0[input], dadx[input], dady[input],
+                                 uniforms->f, rgba_order);
+   }
+
+   const unsigned input2 = shader->linear_coord2 + 1;
+   if (!state->linear2.ok ||
+       uniforms->num_elements < LP_BLUR_MIX_NUM_UNIFORMS)
+      return NULL;
+   return lp_linear_init_mix(blur,
+                             (const struct lp_linear_texture *[2])
+                                { &state->linear, &state->linear2 },
+                             x, y, width, height, oow,
+                             (const float *[2]) { a0[input], a0[input2] },
+                             (const float *[2]) { dadx[input], dadx[input2] },
+                             (const float *[2]) { dady[input], dady[input2] },
+                             uniforms->f[LP_BLUR_MIX], rgba_order);
+}
+
+
 /*
  * Run our configurable linear shader pipeline:
  * x,y is the surface position of the linear region, width, height is the size.
@@ -187,6 +222,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
    /* XXX: Per primitive: Initialize linear or nearest samplers:
     */
    struct lp_linear_sampler samp[LP_MAX_LINEAR_TEXTURES];
+   struct lp_linear_blur blur;
    const int nr_tex = info->num_texs;
    for (int i = 0; i < nr_tex; i++) {
       const struct lp_tgsi_texture_info *tex_info = &info->tex[i];
@@ -203,6 +239,18 @@ lp_fs_linear_run(const struct lp_rast_state *state,
        */
       //boolean perspective = (info->base.input_interpolate[i] ==
       //                       TGSI_INTERPOLATE_PERSPECTIVE);
+
+      if (handles &&
+          (variant->shader->linear_blur || variant->shader->linear_mix)) {
+         jit.tex[i] = init_blur(state, &blur, x, y, width, height, oow,
+                                a0, dadx, dady, rgba_order);
+         if (!jit.tex[i]) {
+            if (LP_DEBUG & DEBUG_LINEAR2)
+               debug_printf("  -- init_blur failed\n");
+            goto fail;
+         }
+         continue;
+      }
 
       if (handles && variant->shader->linear_stretch) {
          const struct lp_jit_buffer *uniforms =
