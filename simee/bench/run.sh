@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Composition-quad benchmark: two lavapipe builds, each with gfxstream's compositor shader and with
 # a texture-only one, in alternating rounds on this machine (quadbench.c says what a frame is). The
-# new build also runs a third time with llvmpipe's linear rasterizer off (LP_PERF=no_rast_linear),
+# new build also runs a third time with llvmpipe's fast paths off (LP_PERF=no_rast_linear,no_solid),
 # as "new-nolinear", to show whether its frame time comes from the linear path.
 #
 #   simee/bench/run.sh BASE_DIR NEW_DIR OUT_DIR [ROUNDS]
 #
 # BASE_DIR and NEW_DIR are unpacked lavapipe tarballs (lib64/vulkan/lvp_icd.json). ROUNDS (default 6)
 # must be a multiple of 3. Every round also times quadbench --scaled (bilinear magnification, which
-# the 1:1 frames never filter) with the texture shader, as shader "scaled". After the rounds come
+# the 1:1 frames never filter) with the texture shader, as shader "scaled", and 150 overlapping solid
+# shapes and images like the ones Skia draws (solid.vert, image.vert). After the rounds come
 # untimed 1:1 frames. Base and new draw the texture shader on a BGRA8 target ("texture-bgra"),
 # tint.frag, which must take the general path in every build, on an RGBA8 and a BGRA8 target ("tint",
 # "tint-bgra"), and the texture shader blended by a constant alpha ("fade"). New and new-nolinear draw
@@ -36,20 +37,25 @@ glslangValidator -V -o "$out/texture.spv" "$here/texture.frag" >/dev/null
 glslangValidator -V -o "$out/tint.spv" "$here/tint.frag" >/dev/null
 glslangValidator -V -o "$out/push16.spv" "$here/push16.frag" >/dev/null
 glslangValidator -V -o "$out/push3.spv" "$here/push3.frag" >/dev/null
+for s in solid image; do
+  glslangValidator -V -o "$out/$s-vert.spv" "$here/$s.vert" >/dev/null
+  glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null
+done
 # The environment that runs build $1 (base, new or new-nolinear), into the array envs.
 set_envs() {
   local dir=$new
   [[ $1 == base ]] && dir=$base
   envs=("VK_DRIVER_FILES=$dir/lib64/vulkan/lvp_icd.json" "VK_ICD_FILENAMES=$dir/lib64/vulkan/lvp_icd.json")
   # LP_PERF takes flag names, not numbers: no_rast_linear is PERF_NO_RAST_LINEAR (0x100).
-  if [[ $1 == new-nolinear ]]; then envs+=("LP_PERF=no_rast_linear"); fi
+  if [[ $1 == new-nolinear ]]; then envs+=("LP_PERF=no_rast_linear,no_solid"); fi
 }
 # Run quadbench on build $1, shader $2, with the arguments that follow; its JSON goes into line.
 quadbench() {
-  local b=$1 shader=$2 rc=0
+  local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
+  [[ $shader != solid* && $shader != image* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
-  line=$(env "${envs[@]}" "$out/quadbench" "$out/vert.spv" "$@") || rc=$?
+  line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
   ((rc == 0)) || failed=1
 }
@@ -60,11 +66,12 @@ for r in $(seq 1 "$rounds"); do
   # Rotate through the three orders, so over every 3 rounds each build runs once in each slot
   # (first, second, last) and none always runs on a warmer or colder machine.
   for b in ${orders[(r - 1) % 3]}; do
-    for shader in compositor texture scaled; do
+    for shader in compositor texture scaled solid image; do
       case $shader in
         compositor) args=("$out/compositor.spv") ;;
         texture) args=("$out/texture.spv" --dump "$out/texture-$b.rgba") ;;
         scaled) args=("$out/texture.spv" --width 1000 --height 1000 --scaled --dump "$out/scaled-$b.rgba") ;;
+        solid | image) args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --instances 150 --dump "$out/$shader-$b.rgba") ;;
       esac
       quadbench "$b" "$shader" "${args[@]}"
       echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\", \"round\": $r}" | tee -a "$out/results.jsonl"
@@ -84,6 +91,11 @@ for b in base new; do
   done
 done
 for b in new new-nolinear; do
+  for shader in solid-bgra image-bgra; do
+    quadbench "$b" "$shader" "$out/${shader%-bgra}.spv" --width 1000 --height 1000 --scaled --instances 150 \
+      --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
+    echo "$b, $shader, untimed: $line"
+  done
   for shader in push16 push16-bgra push3 push3-bgra; do
     args=("$out/${shader%-bgra}.spv" --frames 1 --warmup 0 --push --no-check --dump "$out/$shader-$b.rgba")
     [[ $shader != *-bgra ]] || args+=(--bgra)
@@ -108,11 +120,11 @@ for r in rows:
 med = {k: st.median(v) for k, v in m.items()}
 lines = ["| shader | base, ms/frame | new, ms/frame | new-nolinear, ms/frame | new vs base | new vs new-nolinear |",
          "|---|---|---|---|---|---|"]
-for s in ("compositor", "texture", "scaled"):
+for s in ("compositor", "texture", "scaled", "solid", "image"):
     b, n, nl = med[("base", s)], med[("new", s)], med[("new-nolinear", s)]
     lines.append(f"| {s} | {b:.2f} | {n:.2f} | {nl:.2f} | {100 * (n / b - 1):+.0f}% | {100 * (n / nl - 1):+.0f}% |")
 lines.append("")
-composed = [r for r in rows if r["shader"] != "scaled"]
+composed = [r for r in rows if r["shader"] in ("compositor", "texture")]
 scaled = next(r for r in rows if r["shader"] == "scaled")
 bad = [r for r in composed if r["off_pixels"]]
 lines.append(f"Median over {len(m[('base', 'compositor')])} rounds of each run's median of "
@@ -120,7 +132,7 @@ lines.append(f"Median over {len(m[('base', 'compositor')])} rounds of each run's
              f"{composed[0]['layers']} opaque layers and a translucent one; scaled is one {scaled['src_width']}x{scaled['src_height']} "
              f"hash-noise layer magnified to {scaled['width']}x{scaled['height']} by the texture shader, "
              f"LINEAR, CLAMP_TO_EDGE. new-nolinear is the new build with llvmpipe's linear rasterizer off "
-             f"(LP_PERF=no_rast_linear). " + (f"{len(bad)} runs composed a frame that does not match its layer: "
+             f"(LP_PERF=no_rast_linear,no_solid). " + (f"{len(bad)} runs composed a frame that does not match its layer: "
              + ", ".join(f"{r['build']}/{r['shader']}" for r in bad) if bad else
              f"Every composed frame matched the blend of its layers to 1 in 255 (largest channel error {max(r['max_diff'] for r in composed):.2f})."))
 
@@ -133,7 +145,11 @@ both = ("new", "new-nolinear")
 frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "base"),
           ("1:1, BGRA8 target", "texture-bgra", 1, ("new",), "base"),
           ("tint", "tint", 0, ("new",), "base"), ("tint, BGRA8 target", "tint-bgra", 0, ("new",), "base"),
-          ("constant-alpha fade", "fade", 1, ("new",), "base")]
+          ("constant-alpha fade", "fade", 1, ("new",), "base"),
+          ("solid shapes", "solid", 0, ("new",), "new-nolinear"),
+          ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
+          ("images", "image", 2, ("new",), "new-nolinear"),
+          ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear")]
 for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "push3")):
     frames += [(name, shader, 0, ("new",), "new-nolinear"),
                (f"{name}, BGRA8 target", f"{shader}-bgra", 0, ("new",), "new-nolinear")]
@@ -154,11 +170,11 @@ lines += ["", "FAIL: too far from the general path: " + ", ".join(over) + "." if
           "Every frame is as close to the general path's as allowed."]
 slow = False
 lines.append("")
-for name, shader in (("1:1", "texture"), ("scaled", "scaled")):
+for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", "solid"), ("images", "image")):
     ratio = med[("new", shader)] / med[("new-nolinear", shader)]
     ok = ratio <= 0.7
     slow |= not ok
-    lines.append(f"{'' if ok else 'FAIL: '}The texture shader's {name} frame {'takes' if ok else 'does not take'} the linear path: "
+    lines.append(f"{'' if ok else 'FAIL: '}The {name} frame {'takes' if ok else 'does not take'} the fast path: "
                  f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
 lines += ["", "Occlusion query over three render passes, new build:", ""]
 for q in map(json.loads, open(f"{sys.argv[3]}/queries.jsonl")):
