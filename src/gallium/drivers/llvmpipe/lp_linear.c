@@ -69,6 +69,125 @@ linear_fallback(const struct lp_rast_state *state,
 }
 
 
+/* Only on x86-64: elsewhere the generated code is faster, as finding out that
+ * all of a vector is clear or opaque takes longer than blending it.
+ */
+#if DETECT_ARCH_X86_64 && defined(__GNUC__)
+#include <immintrin.h>
+#define LINEAR_OVER 1
+
+/* Is it src + dst * (1 - src alpha) on 8-bit RGBA? */
+static bool
+is_over(const struct lp_fragment_shader_variant_key *key)
+{
+   const struct pipe_rt_blend_state *rt = &key->blend.rt[0];
+
+   return !key->blend.logicop_enable && !key->alpha.enabled &&
+          rt->blend_enable && rt->colormask == 0xf &&
+          rt->rgb_func == PIPE_BLEND_ADD &&
+          rt->rgb_src_factor == PIPE_BLENDFACTOR_ONE &&
+          rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
+          rt->alpha_func == PIPE_BLEND_ADD &&
+          rt->alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
+          rt->alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
+          (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM);
+}
+
+
+/* dst * (1 - src alpha) of 2 pixels, as lp_build_mul_norm() rounds it. */
+static ALWAYS_INLINE __m128i
+over_epi16(__m128i s, __m128i d)
+{
+   __m128i a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(s, 0xff), 0xff);
+   a = _mm_sub_epi16(_mm_set1_epi16(0xff), a);
+   d = _mm_add_epi16(_mm_mullo_epi16(d, a), _mm_set1_epi16(0x80));
+   return _mm_srli_epi16(_mm_add_epi16(d, _mm_srli_epi16(d, 8)), 8);
+}
+
+
+/* Blend 4 pixels.  Most of a layer is all clear or all opaque. */
+static ALWAYS_INLINE void
+over4(uint32_t *dst, __m128i s)
+{
+   const __m128i zero = _mm_setzero_si128();
+
+   if (_mm_movemask_epi8(_mm_cmpeq_epi32(s, zero)) == 0xffff)
+      return;
+
+   const __m128i ones = _mm_cmpeq_epi8(s, _mm_set1_epi8(-1));
+   if ((_mm_movemask_epi8(ones) & 0x8888) != 0x8888) {
+      const __m128i d = _mm_loadu_si128((const __m128i *)dst);
+      const __m128i lo = over_epi16(_mm_unpacklo_epi8(s, zero),
+                                    _mm_unpacklo_epi8(d, zero));
+      const __m128i hi = over_epi16(_mm_unpackhi_epi8(s, zero),
+                                    _mm_unpackhi_epi8(d, zero));
+      s = _mm_adds_epu8(s, _mm_packus_epi16(lo, hi));
+   }
+   _mm_storeu_si128((__m128i *)dst, s);
+}
+
+
+#define TARGET_AVX2 __attribute__((target("avx2")))
+
+static ALWAYS_INLINE TARGET_AVX2 __m256i
+over_epi16_avx2(__m256i s, __m256i d)
+{
+   __m256i a = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(s, 0xff), 0xff);
+   a = _mm256_sub_epi16(_mm256_set1_epi16(0xff), a);
+   d = _mm256_add_epi16(_mm256_mullo_epi16(d, a), _mm256_set1_epi16(0x80));
+   return _mm256_srli_epi16(_mm256_add_epi16(d, _mm256_srli_epi16(d, 8)), 8);
+}
+
+
+/* Whole groups of 8 pixels.  Returns the number of pixels done. */
+static TARGET_AVX2 unsigned
+over_row_avx2(uint32_t *restrict dst, const uint32_t *restrict src,
+              unsigned width)
+{
+   const __m256i zero = _mm256_setzero_si256();
+   const __m256i alpha = _mm256_set1_epi32(0xff000000);
+   unsigned x;
+
+   for (x = 0; x + 8 <= width; x += 8) {
+      __m256i s = _mm256_loadu_si256((const __m256i *)&src[x]);
+
+      if (_mm256_testz_si256(s, s))
+         continue;
+      if (!_mm256_testc_si256(s, alpha)) {
+         const __m256i d = _mm256_loadu_si256((const __m256i *)&dst[x]);
+         const __m256i lo = over_epi16_avx2(_mm256_unpacklo_epi8(s, zero),
+                                            _mm256_unpacklo_epi8(d, zero));
+         const __m256i hi = over_epi16_avx2(_mm256_unpackhi_epi8(s, zero),
+                                            _mm256_unpackhi_epi8(d, zero));
+         s = _mm256_adds_epu8(s, _mm256_packus_epi16(lo, hi));
+      }
+      _mm256_storeu_si256((__m256i *)&dst[x], s);
+   }
+   return x;
+}
+
+
+static void
+over_row(uint32_t *restrict dst, const uint32_t *restrict src,
+         unsigned width, bool avx2)
+{
+   unsigned x = avx2 ? over_row_avx2(dst, src, width) : 0;
+
+   for (; x + 4 <= width; x += 4)
+      over4(&dst[x], _mm_loadu_si128((const __m128i *)&src[x]));
+
+   if (x < width) {
+      alignas(16) uint32_t s[4] = {0}, d[4] = {0};
+      memcpy(s, &src[x], (width - x) * 4);
+      memcpy(d, &dst[x], (width - x) * 4);
+      over4(d, _mm_load_si128((const __m128i *)s));
+      memcpy(&dst[x], d, (width - x) * 4);
+   }
+}
+#endif /* LINEAR_OVER */
+
+
 /* The texels of Android's blur, or NULL. */
 static struct lp_linear_elem *
 init_blur(const struct lp_rast_state *state, struct lp_linear_blur *blur,
@@ -347,6 +466,18 @@ lp_fs_linear_run(const struct lp_rast_state *state,
          return true;
       }
    }
+
+#ifdef LINEAR_OVER
+   if (handles && is_over(key)) {
+      const bool avx2 = util_get_cpu_caps()->has_avx2;
+      uint8_t *dst = color + x * 4 + y * stride;
+
+      for (unsigned iy = 0; iy < height; iy++, dst += stride)
+         over_row((uint32_t *)dst, jit.tex[0]->fetch(jit.tex[0]), width,
+                  avx2);
+      return true;
+   }
+#endif
 
    /* JIT function already does blending */
    jit.color0 = color + x * 4 + y * stride;
