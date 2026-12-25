@@ -154,6 +154,7 @@ for b in base new new-nolinear; do
   steady "$b" mix mix --instances 150 --blur
   steady "$b" mix-bgra mix --instances 150 --blur --bgra
   steady "$b" mix-full mix --instances 150 --blur-full
+  steady "$b" mix-none mix --instances 150 --blur-none
 done
 for b in new new-nolinear; do
   steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
@@ -287,7 +288,8 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("blur, BGRA8 target", "blur-bgra", 1, ("new",), "new-nolinear"),
           ("mix of two textures", "mix", 2, ("new",), "new-nolinear"),
           ("mix of two textures, BGRA8 target", "mix-bgra", 2, ("new",), "new-nolinear"),
-          ("mix, all of one texture", "mix-full", 1, ("new",), "new-nolinear")]
+          ("mix, all of the first texture", "mix-full", 1, ("new",), "new-nolinear"),
+          ("mix, all of the second texture", "mix-none", 1, ("new",), "new-nolinear")]
 # The vector widths and shortcuts of the fast path must not change a byte.
 frames += [(f"{shader}, against the release", shader, 0, ("new",), "base")
            for shader in ("scaled", "image", "image-bgra", "mask", "mask-bgra", "stretch", "stretch-both", "stretch-bgra",

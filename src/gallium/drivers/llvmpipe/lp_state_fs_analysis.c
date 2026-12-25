@@ -1259,7 +1259,8 @@ match_texture_blur(nir_shader *nir, struct lp_fragment_shader *fs)
    bool ok = false;
    if (x->store && match_store(nir, x->store)) {
       const uint16_t *color = x->defs[x->store->src[1].ssa->index];
-      ok = color[3] == expr(x, EXPR_CONST, fui(1.0f), 0, 0, 0) &&
+      const unsigned one = expr(x, EXPR_CONST, fui(1.0f), 0, 0, 0);
+      ok = one && color[3] == one &&
            (match_blur_pass(x, color, fs) || match_blur_mix(x, color, fs));
    }
 

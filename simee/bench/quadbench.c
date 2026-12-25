@@ -19,7 +19,8 @@
 // alpha is the last (use it with --no-check, for a fragment shader that ignores the textures).
 // --stretch gives it the uniforms of Android's stretch effect instead, pulled in y only as a list is, and
 // --stretch-both pulls x from its start and y from its end; --blur gives it those of blur.frag and
-// mix.frag, with hash noise in the second texture (binding 2), and --blur-full mixes all of the first.
+// mix.frag, with hash noise in the second texture (binding 2), and --blur-full mixes all of the first,
+// --blur-none all of the second.
 // --query draws the render pass QUERY_PASSES times in a frame, inside one occlusion query, with a
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
@@ -142,7 +143,7 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full | --blur-none] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--stretch-both")) push = 1, stretch = 2;
         else if (!strcmp(argv[i], "--blur")) push = blur = 1;
         else if (!strcmp(argv[i], "--blur-full")) push = 1, blur = 2;
+        else if (!strcmp(argv[i], "--blur-none")) push = 1, blur = 3;
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
@@ -392,7 +394,7 @@ int main(int argc, char** argv) {
     if (stretch == 2) STRETCH[27] = amount, STRETCH[28] = -amount;
     // blur.frag and mix.frag name these.
     const float BLUR[32] = {[4] = 0.9f, [9] = 1.1f, [12] = 0.02f, [13] = -0.03f, [14] = 1, [16] = 0.0031f,
-                            [28] = blur == 2 ? 1 : 0.35f};
+                            [28] = blur == 3 ? 0 : blur == 2 ? 1 : 0.35f};
     const void* push_data = blur ? BLUR : stretch ? STRETCH : PUSH;
     const uint32_t push_size = blur ? sizeof BLUR : stretch ? sizeof STRETCH : sizeof PUSH;
     const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
