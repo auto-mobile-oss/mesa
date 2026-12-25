@@ -49,6 +49,7 @@
 #include "lp_scene.h"
 #include "lp_screen.h"
 #include "lp_tex_sample.h"
+#include "util/format/u_format.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -74,6 +75,105 @@ const float lp_sample_pos_8x[8][2] = { { 0.5625, 0.3125 },
                                        { 0.6875, 0.9375 },
                                        { 0.9375, 0.0625 } };
 
+/* Trial only: per scene, how many tiles are cleared, and what follows the last clear in each. */
+static void
+log_clears(struct lp_scene *scene)
+{
+   unsigned clear = 0, only = 0, over = 0, fill = 0, other = 0, multi = 0, empty = 0, none = 0;
+   unsigned long long px = 0, fill_px = 0, only_px = 0;
+   unsigned color = 0;
+   const unsigned w = scene->fb.width, h = scene->fb.height;
+
+   if (!scene->fb.nr_cbufs || !scene->fb.cbufs[0].texture)
+      return;
+
+   for (unsigned ty = 0; ty < scene->tiles_y; ty++) {
+      for (unsigned tx = 0; tx < scene->tiles_x; tx++) {
+         const struct cmd_bin *bin = lp_scene_get_bin(scene, tx, ty);
+         const struct lp_rast_state *state = NULL;
+         const int x0 = tx * TILE_SIZE, y0 = ty * TILE_SIZE;
+         const int x1 = MIN2(x0 + TILE_SIZE, (int)w) - 1, y1 = MIN2(y0 + TILE_SIZE, (int)h) - 1;
+         unsigned clears = 0, draws = 0, covers = 0, fills = 0;
+
+         for (const struct cmd_block *b = bin->head; b; b = b->next) {
+            for (unsigned k = 0; k < b->count; k++) {
+               const struct lp_rast_shader_inputs *in = NULL;
+               switch (b->cmd[k]) {
+               case LP_RAST_OP_CLEAR_COLOR:
+                  clears++;
+                  draws = covers = fills = 0;
+                  color = b->arg[k].clear_rb->color_val.ui[0];
+                  break;
+               case LP_RAST_OP_SET_STATE:
+                  state = b->arg[k].set_state;
+                  break;
+               case LP_RAST_OP_CLEAR_ZSTENCIL:
+               case LP_RAST_OP_BEGIN_QUERY:
+               case LP_RAST_OP_END_QUERY:
+                  break;
+               case LP_RAST_OP_SHADE_TILE:
+               case LP_RAST_OP_SHADE_TILE_OPAQUE:
+               case LP_RAST_OP_BLIT:
+                  draws++;
+                  covers++;
+                  in = b->arg[k].shade_tile;
+                  break;
+               case LP_RAST_OP_RECTANGLE: {
+                  const struct u_rect *box = &b->arg[k].rectangle->box;
+                  draws++;
+                  if (box->x0 <= x0 && box->y0 <= y0 && box->x1 >= x1 && box->y1 >= y1) {
+                     covers++;
+                     in = &b->arg[k].rectangle->inputs;
+                  }
+                  break;
+               }
+               default:
+                  draws++;
+                  break;
+               }
+               if (in && ((state && state->variant->opaque) || in->solid == LP_SOLID_FILL))
+                  fills++;
+            }
+         }
+
+         const unsigned n = (x1 - x0 + 1) * (y1 - y0 + 1);
+         if (!clears) {
+            if (draws)
+               none++;
+            else
+               empty++;
+            continue;
+         }
+         clear++;
+         px += n * clears;
+         multi += clears > 1;
+         if (!draws) {
+            only++;
+            only_px += n;
+         } else if (fills) {
+            fill++;
+            fill_px += n;
+         } else if (covers) {
+            over++;
+         } else {
+            other++;
+         }
+      }
+   }
+
+   FILE *f = lp_jitlog_begin();
+   if (!f)
+      return;
+   fprintf(f, "C %lld %ux%u %s tex=%p zs=%d queries=%d linear=%d tiles=%u color=%08x clear=%u only=%u fill=%u "
+           "over=%u other=%u multi=%u noclear=%u empty=%u px=%llu only_px=%llu fill_px=%llu\n",
+           (long long)os_time_get_nano(), w, h, util_format_short_name(scene->fb.cbufs[0].format),
+           (void *)scene->fb.cbufs[0].texture, scene->fb.zsbuf.texture != NULL, scene->had_queries,
+           scene->permit_linear_rasterizer, scene->tiles_x * scene->tiles_y, color, clear, only, fill, over, other,
+           multi, none, empty, px, only_px, fill_px);
+   lp_jitlog_end(f);
+}
+
+
 /**
  * Begin rasterizing a scene.
  * Called once per scene by one thread.
@@ -87,6 +187,7 @@ lp_rast_begin(struct lp_rasterizer *rast,
    LP_DBG(DEBUG_RAST, "%s\n", __func__);
 
    lp_scene_begin_rasterization(scene);
+   log_clears(scene);
    lp_scene_bin_iter_begin(scene);
 }
 

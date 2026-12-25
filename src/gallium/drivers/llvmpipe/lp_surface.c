@@ -35,6 +35,8 @@
 #include "lp_texture.h"
 #include "lp_query.h"
 #include "lp_rast.h"
+#include "gallivm/lp_bld_debug.h"
+#include "util/os_time.h"
 
 
 static void
@@ -290,6 +292,12 @@ lp_clear_color_texture_helper(struct pipe_transfer *dst_trans,
    assert(dst_trans->stride > 0);
 
    util_pack_color_union(format, &uc, color);
+
+   FILE *f = lp_jitlog_begin();
+   if (f) {
+      fprintf(f, "D %lld %ux%ux%u color=%08x\n", (long long)os_time_get_nano(), width, height, depth, uc.ui[0]);
+      lp_jitlog_end(f);
+   }
 
    util_fill_box(dst_map, format,
                  dst_trans->stride, dst_trans->layer_stride,
