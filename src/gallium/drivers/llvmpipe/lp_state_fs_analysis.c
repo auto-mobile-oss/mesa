@@ -31,6 +31,7 @@
 #include "lp_debug.h"
 #include "lp_solid.h"
 #include "lp_state.h"
+#include "lp_stretch.h"
 #include "nir.h"
 
 /*
@@ -592,6 +593,59 @@ match_texcoord(const struct lp_fragment_shader *fs, nir_scalar s,
 }
 
 
+/* Is it a store of all of a vec4 to the only output? */
+static bool
+match_store(nir_shader *nir, const nir_intrinsic_instr *store)
+{
+   if (nir_intrinsic_write_mask(store) != 0xf ||
+       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
+      return false;
+
+   const nir_variable *out = nir_intrinsic_get_var(store, 0);
+   return out && out->data.mode == nir_var_shader_out &&
+          out->type == glsl_vec4_type() && !out->data.location_frac &&
+          !out->data.driver_location && !out->data.index &&
+          store->src[1].ssa->num_components == 4;
+}
+
+
+/* Match a 2D lookup through handles with no lod, offset, ... and note where
+ * the descriptors are.  Returns the texcoord, or NULL.
+ */
+static nir_def *
+match_lookup(const nir_tex_instr *tex, struct lp_fragment_shader *fs)
+{
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   const int b = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (tex->op != (b < 0 ? nir_texop_tex : nir_texop_txb) ||
+       tex->num_srcs != (b < 0 ? 3 : 4) ||
+       c < 0 || t < 0 || s < 0 || tex->def.num_components != 4 ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
+       tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
+       !match_handle(tex->src[t].src.ssa, &fs->linear_tex) ||
+       !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
+      return NULL;
+   return tex->src[c].src.ssa;
+}
+
+
+/* Note the texture info that llvmpipe_nir_fn_is_linear_compat() would. */
+static void
+set_copy_info(struct lp_fragment_shader *fs, unsigned coord)
+{
+   /* This was the number of plain TEX, which leaves out one with a bias. */
+   fs->info.num_texs = 1;
+   fs->info.tex[0] = (struct lp_tgsi_texture_info) {
+      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0, .u.index = coord },
+                 { .file = TGSI_FILE_INPUT, .swizzle = 1, .u.index = coord } },
+      .target = TGSI_TEXTURE_2D,
+      .modifier = LP_BLD_TEX_MODIFIER_NONE,
+   };
+}
+
+
 /*
  * Match the lavapipe shaders that the linear path takes, which copy a
  * texture with no other effect:
@@ -636,15 +690,7 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
    }
 
    /* The output is the texel, maybe tinted... */
-   if (!tex || !store || nir_intrinsic_write_mask(store) != 0xf ||
-       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
-      return false;
-
-   const nir_variable *out = nir_intrinsic_get_var(store, 0);
-   if (!out || out->data.mode != nir_var_shader_out ||
-       out->type != glsl_vec4_type() || out->data.location_frac ||
-       out->data.driver_location || out->data.index ||
-       store->src[1].ssa->num_components != 4 ||
+   if (!tex || !store || !match_store(nir, store) ||
        tex->def.num_components != 4)
       return false;
 
@@ -653,23 +699,14 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
       return false;
 
    /* ... of a 2D lookup with no lod, offset, ... */
-   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-   const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
-   const int b = nir_tex_instr_src_index(tex, nir_tex_src_bias);
-   if (tex->op != (b < 0 ? nir_texop_tex : nir_texop_txb) ||
-       tex->num_srcs != (b < 0 ? 3 : 4) ||
-       c < 0 || t < 0 || s < 0 ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
-       tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
-       !match_handle(tex->src[t].src.ssa, &fs->linear_tex) ||
-       !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
+   nir_def *texcoord = match_lookup(tex, fs);
+   if (!texcoord)
       return false;
 
    /* ... at an ordinary perspective varying, maybe clamped. */
    for (unsigned i = 0; i < 2; i++) {
       int coord, subset;
-      if (!match_texcoord(fs, nir_scalar_resolved(tex->src[c].src.ssa, i),
+      if (!match_texcoord(fs, nir_scalar_resolved(texcoord, i),
                           i, &coord, &subset) ||
           (i && (coord != fs->info.tex[0].coord[0].u.index ||
                  subset != fs->linear_subset)))
@@ -678,17 +715,359 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
       fs->info.tex[0].coord[0].u.index = coord;
    }
 
-   /* This was the number of plain TEX, which leaves out one with a bias. */
-   fs->info.num_texs = 1;
-
-   const unsigned coord = fs->info.tex[0].coord[0].u.index;
-   fs->info.tex[0] = (struct lp_tgsi_texture_info) {
-      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0, .u.index = coord },
-                 { .file = TGSI_FILE_INPUT, .swizzle = 1, .u.index = coord } },
-      .target = TGSI_TEXTURE_2D,
-      .modifier = LP_BLD_TEX_MODIFIER_NONE,
-   };
+   set_copy_info(fs, fs->info.tex[0].coord[0].u.index);
    return true;
+}
+
+
+/*
+ * Scalar expressions, to compare a whole computation, control flow included,
+ * with the one expected.  Equal expressions have the same number; 0 is one
+ * that is not known.
+ */
+enum {
+   EXPR_CONST = nir_num_opcodes,        /* value: the bits */
+   EXPR_UNIFORM,                        /* value: byte offset in buffer 0 */
+   EXPR_INPUT,                          /* value: input * 4 + component */
+};
+
+struct exprs {
+   struct expr {
+      unsigned op, value;
+      uint16_t src[3];
+   } e[256];
+   unsigned count;
+
+   const struct lp_fragment_shader *fs;
+   uint16_t (*defs)[4];                 /* per nir_def index */
+   const nir_def *regs[8];              /* the decl_regs; defs has the values */
+   unsigned num_regs;
+   nir_tex_instr *tex;
+   nir_intrinsic_instr *store;
+   int input;                           /* the one read, or -1 */
+};
+
+
+static unsigned
+expr(struct exprs *x, unsigned op, unsigned value,
+     unsigned a, unsigned b, unsigned c)
+{
+   if (op < nir_num_opcodes) {
+      const nir_op_info *info = &nir_op_infos[op];
+      if (!a || (info->num_inputs > 1 && !b) || (info->num_inputs > 2 && !c))
+         return 0;
+      if ((info->algebraic_properties & NIR_OP_IS_2SRC_COMMUTATIVE) && a > b)
+         SWAP(a, b);
+   }
+
+   for (unsigned i = 1; i < x->count; i++) {
+      if (x->e[i].op == op && x->e[i].value == value &&
+          x->e[i].src[0] == a && x->e[i].src[1] == b && x->e[i].src[2] == c)
+         return i;
+   }
+   if (x->count >= ARRAY_SIZE(x->e))
+      return 0;
+   x->e[x->count] = (struct expr) { op, value, { a, b, c } };
+   return x->count++;
+}
+
+
+static unsigned
+select_expr(struct exprs *x, unsigned cond, unsigned a, unsigned b)
+{
+   return a == b ? a : expr(x, nir_op_bcsel, 0, cond, a, b);
+}
+
+
+static void
+alu_exprs(struct exprs *x, const nir_alu_instr *alu)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+   uint16_t *def = x->defs[alu->def.index];
+
+   if (alu->def.num_components > 4 || info->num_inputs > 4)
+      return;
+
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      unsigned src[4] = { 0 };
+      for (unsigned i = 0; i < info->num_inputs; i++) {
+         const unsigned comp =
+            alu->src[i].swizzle[info->input_sizes[i] ? 0 : c];
+         if (comp < 4)
+            src[i] = x->defs[alu->src[i].src.ssa->index][comp];
+      }
+      if (alu->op == nir_op_mov)
+         def[c] = src[0];
+      else if (nir_op_is_vec(alu->op))
+         def[c] = src[c];
+      else if (info->output_size == 0 && info->num_inputs <= 3 &&
+               (alu->def.bit_size == 32 || alu->def.bit_size == 1))
+         def[c] = expr(x, alu->op, 0, src[0], src[1], src[2]);
+   }
+}
+
+
+static bool
+intrinsic_exprs(struct exprs *x, nir_intrinsic_instr *intrin)
+{
+   uint16_t *def = nir_intrinsic_infos[intrin->intrinsic].has_dest ?
+      x->defs[intrin->def.index] : NULL;
+
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_const_buf_base_addr_lvp:
+      return true;             /* match_lookup() looks at these */
+
+   case nir_intrinsic_load_deref: {
+      for (unsigned c = 0; c < intrin->def.num_components; c++) {
+         int input;
+         unsigned comp;
+         if (!match_input(x->fs, nir_get_scalar(&intrin->def, c),
+                          glsl_vec2_type(), LP_INTERP_PERSPECTIVE,
+                          &input, &comp) ||
+             (x->input >= 0 && x->input != input))
+            return false;
+         x->input = input;
+         def[c] = expr(x, EXPR_INPUT, input * 4 + comp, 0, 0, 0);
+      }
+      return true;
+   }
+
+   case nir_intrinsic_load_ubo:
+      if (!nir_src_is_const(intrin->src[0]) ||
+          nir_src_as_uint(intrin->src[0]) != 0 ||
+          !nir_src_is_const(intrin->src[1]) ||
+          intrin->def.bit_size != 32 || intrin->def.num_components > 4)
+         return false;
+      for (unsigned c = 0; c < intrin->def.num_components; c++)
+         def[c] = expr(x, EXPR_UNIFORM,
+                       nir_src_as_uint(intrin->src[1]) + c * 4, 0, 0, 0);
+      return true;
+
+   case nir_intrinsic_decl_reg:
+      if (x->num_regs >= ARRAY_SIZE(x->regs) ||
+          nir_intrinsic_num_components(intrin) != 1 ||
+          nir_intrinsic_num_array_elems(intrin) != 0 ||
+          nir_intrinsic_bit_size(intrin) != 32)
+         return false;
+      x->regs[x->num_regs++] = &intrin->def;
+      return true;
+
+   case nir_intrinsic_load_reg:
+      if (nir_intrinsic_base(intrin) ||
+          nir_intrinsic_legacy_fabs(intrin) ||
+          nir_intrinsic_legacy_fneg(intrin))
+         return false;
+      def[0] = x->defs[intrin->src[0].ssa->index][0];
+      return true;
+
+   case nir_intrinsic_store_reg:
+      if (nir_intrinsic_base(intrin) || nir_intrinsic_legacy_fsat(intrin) ||
+          nir_intrinsic_write_mask(intrin) != 1)
+         return false;
+      x->defs[intrin->src[1].ssa->index][0] =
+         x->defs[intrin->src[0].ssa->index][0];
+      return true;
+
+   case nir_intrinsic_store_deref:
+      if (x->store)
+         return false;
+      x->store = intrin;
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+
+/* Go through a list of blocks and ifs in order.  Returns false for what the
+ * expressions don't cover, such as loops and discards.
+ */
+static bool
+cf_list_exprs(struct exprs *x, struct exec_list *list)
+{
+   unsigned cond = 0;           /* of the if just before a block */
+   nir_if *nif = NULL;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         uint16_t before[ARRAY_SIZE(x->regs)], then[ARRAY_SIZE(x->regs)];
+         const unsigned num_regs = x->num_regs;
+
+         nif = nir_cf_node_as_if(node);
+         cond = x->defs[nif->condition.ssa->index][0];
+
+         for (unsigned i = 0; i < num_regs; i++)
+            before[i] = x->defs[x->regs[i]->index][0];
+         if (!cf_list_exprs(x, &nif->then_list))
+            return false;
+         for (unsigned i = 0; i < num_regs; i++) {
+            uint16_t *reg = x->defs[x->regs[i]->index];
+            then[i] = reg[0];
+            reg[0] = before[i];
+         }
+         if (!cf_list_exprs(x, &nif->else_list) || x->num_regs != num_regs)
+            return false;
+         for (unsigned i = 0; i < num_regs; i++) {
+            uint16_t *reg = x->defs[x->regs[i]->index];
+            reg[0] = select_expr(x, cond, then[i], reg[0]);
+         }
+         continue;
+      }
+      if (node->type != nir_cf_node_block)
+         return false;
+
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+            alu_exprs(x, nir_instr_as_alu(instr));
+            break;
+         case nir_instr_type_deref:
+            break;
+         case nir_instr_type_load_const: {
+            const nir_load_const_instr *load = nir_instr_as_load_const(instr);
+            if (load->def.bit_size != 32)
+               break;
+            for (unsigned c = 0; c < MIN2(load->def.num_components, 4); c++)
+               x->defs[load->def.index][c] =
+                  expr(x, EXPR_CONST, load->value[c].u32, 0, 0, 0);
+            break;
+         }
+         case nir_instr_type_phi: {
+            nir_phi_instr *phi = nir_instr_as_phi(instr);
+            unsigned src[2] = { 0 };
+            if (!nif || phi->def.num_components != 1)
+               return false;
+            nir_foreach_phi_src(s, phi)
+               src[s->pred != nir_if_last_then_block(nif)] =
+                  x->defs[s->src.ssa->index][0];
+            x->defs[phi->def.index][0] = select_expr(x, cond, src[0], src[1]);
+            break;
+         }
+         case nir_instr_type_tex:
+            if (x->tex)
+               return false;
+            x->tex = nir_instr_as_tex(instr);
+            break;
+         case nir_instr_type_intrinsic:
+            if (!intrinsic_exprs(x, nir_instr_as_intrinsic(instr)))
+               return false;
+            break;
+         default:
+            return false;
+         }
+      }
+      nif = NULL;
+   }
+   return true;
+}
+
+
+/* What lp_stretch.h describes, for one axis. */
+static unsigned
+stretch_expr(struct exprs *x, unsigned axis)
+{
+#define ADD(a, b) expr(x, nir_op_fadd, 0, a, b, 0)
+#define MUL(a, b) expr(x, nir_op_fmul, 0, a, b, 0)
+#define DIV(a, b) expr(x, nir_op_fdiv, 0, a, b, 0)
+#define NEG(a) expr(x, nir_op_fneg, 0, a, 0, 0)
+#define UNIFORM(u) expr(x, EXPR_UNIFORM, (u) * 4, 0, 0, 0)
+   const unsigned zero = expr(x, EXPR_CONST, 0, 0, 0, 0);
+   const unsigned one = expr(x, EXPR_CONST, fui(1.0f), 0, 0, 0);
+   const unsigned distance = UNIFORM(LP_STRETCH_DISTANCE + axis);
+   const unsigned stretched = UNIFORM(LP_STRETCH_STRETCHED + axis);
+   const unsigned inverse = UNIFORM(LP_STRETCH_INVERSE_DISTANCE + axis);
+   const unsigned difference = UNIFORM(LP_STRETCH_DIFFERENCE + axis);
+   const unsigned amount = UNIFORM(LP_STRETCH_AMOUNT + axis);
+   const unsigned size = UNIFORM(LP_STRETCH_SIZE + axis);
+   const unsigned k = UNIFORM(LP_STRETCH_K);
+   const unsigned p = ADD(expr(x, EXPR_INPUT, x->input * 4 + axis, 0, 0, 0),
+                          UNIFORM(LP_STRETCH_SCROLL + axis));
+   const unsigned end = ADD(size, NEG(distance));
+   unsigned side[2];
+
+   for (unsigned i = 0; i < 2; i++) {
+      const unsigned d = i ? ADD(p, NEG(end)) : ADD(distance, NEG(p));
+      const unsigned e = ADD(ADD(one, NEG(k)), MUL(MUL(d, inverse), k));
+      const unsigned m = MUL(amount, e);
+      side[i] = ADD(stretched, NEG(DIV(d, ADD(one, i ? NEG(m) : m))));
+   }
+
+   const unsigned at_start =
+      select_expr(x, expr(x, nir_op_fge, 0, distance, p, 0),
+                  side[0], ADD(difference, p));
+   const unsigned at_end =
+      select_expr(x, expr(x, nir_op_fge, 0, p, end, 0),
+                  ADD(size, NEG(side[1])), ADD(NEG(difference), p));
+   return select_expr(x, expr(x, nir_op_flt, 0, zero, amount, 0), at_start,
+                      select_expr(x, expr(x, nir_op_flt, 0, amount, zero, 0),
+                                  at_end, p));
+#undef ADD
+#undef MUL
+#undef DIV
+#undef NEG
+#undef UNIFORM
+}
+
+
+/*
+ * Match a texture copy whose texcoord Android's stretch effect warps.
+ */
+static bool
+match_texture_stretch(nir_shader *nir, struct lp_fragment_shader *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   /* Only worth it for a shader with branches and one lookup. */
+   if (nir_start_block(impl) == nir_impl_last_block(impl) ||
+       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0) ||
+       nir->info.fs.uses_discard || nir->info.writes_memory)
+      return false;
+
+   struct exprs *x = CALLOC_STRUCT(exprs);
+   if (!x)
+      return false;
+   x->defs = CALLOC(impl->ssa_alloc, sizeof *x->defs);
+   x->count = 1;
+   x->fs = fs;
+   x->input = -1;
+
+   bool ok = false;
+   nir_def *texcoord;
+   const nir_block *last = nir_impl_last_block(impl);
+
+   if (x->defs && cf_list_exprs(x, &impl->body) &&
+       x->input >= 0 && x->tex && x->store &&
+       x->tex->instr.block == last && x->store->instr.block == last &&
+       match_store(nir, x->store) &&
+       is_same_vec(x->store->src[1].ssa, &x->tex->def) &&
+       (texcoord = match_lookup(x->tex, fs))) {
+      const unsigned warped[2] = { stretch_expr(x, 0), stretch_expr(x, 1) };
+
+      ok = true;
+      for (unsigned i = 0; i < 2; i++) {
+         unsigned sum = expr(x, EXPR_UNIFORM,
+                             (LP_STRETCH_MATRIX + 8 + i) * 4, 0, 0, 0);
+         for (int j = 1; j >= 0; j--) {
+            const unsigned m =
+               expr(x, EXPR_UNIFORM,
+                    (LP_STRETCH_MATRIX + j * 4 + i) * 4, 0, 0, 0);
+            sum = expr(x, nir_op_ffma_weak, 0, m, warped[j], sum);
+         }
+         ok &= sum && sum == x->defs[texcoord->index][i];
+      }
+   }
+
+   if (ok) {
+      fs->linear_tint = -1;
+      fs->linear_subset = -1;
+      fs->linear_mask = false;
+      fs->linear_stretch = true;
+      set_copy_info(fs, x->input);
+   }
+   FREE(x->defs);
+   FREE(x);
+   return ok;
 }
 
 
@@ -702,7 +1081,9 @@ llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
    shader->solid = lp_solid_check_shader(shader->base.ir.nir);
    shader->core_input = shader->solid ?
       lp_solid_find_core_input(shader->base.ir.nir) : -1;
-   shader->is_handle_copy = match_texture_copy(shader->base.ir.nir, shader);
+   shader->is_handle_copy =
+      match_texture_copy(shader->base.ir.nir, shader) ||
+      match_texture_stretch(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {
       shader->kind = LP_FS_KIND_LLVM_LINEAR;

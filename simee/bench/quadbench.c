@@ -17,6 +17,8 @@
 // --fade blends every layer by a constant alpha instead (use it with --no-check).
 // --push gives the fragment shader 8 floats of push constants, each a different k / 255 (PUSH below);
 // alpha is the last (use it with --no-check, for a fragment shader that ignores the textures).
+// --stretch gives it the uniforms of Android's stretch effect instead, pulled in y only as a list is, and
+// --stretch-both pulls x from its start and y from its end.
 // --query draws the render pass QUERY_PASSES times in a frame, inside one occlusion query, with a
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
@@ -139,12 +141,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
     int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
@@ -152,6 +154,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--bgra")) bgra = 1;
         else if (!strcmp(argv[i], "--fade")) fade = 1;
         else if (!strcmp(argv[i], "--push")) push = 1;
+        else if (!strcmp(argv[i], "--stretch")) push = stretch = 1;
+        else if (!strcmp(argv[i], "--stretch-both")) push = 1, stretch = 2;
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
@@ -368,7 +372,15 @@ int main(int argc, char** argv) {
     CHECK(vkCreateFramebuffer(dev, &fci, NULL, &fb));
 
     const float PUSH[8] = {230 / 255.f, 26 / 255.f, 128 / 255.f, 77 / 255.f, 51 / 255.f, 102 / 255.f, 153 / 255.f, 1};
-    const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH};
+    // stretch.frag names these. The texcoord goes from 0 to about 1, and the effect reaches 0.6 of it.
+    const float amount = 0.15f, reach = 0.6f, pulled = reach / (1 + amount);
+    float STRETCH[32] = {[4] = 1, [9] = 1, [14] = 1, [17] = reach, [18] = reach, [19] = pulled, [20] = pulled,
+                         [21] = 1 / reach, [22] = 1 / reach, [23] = pulled - reach, [24] = pulled - reach,
+                         [25] = 0.01f, [26] = 0.02f, [27] = 0, [28] = amount, [29] = 1, [30] = 1, [31] = 0.7f};
+    if (stretch == 2) STRETCH[27] = amount, STRETCH[28] = -amount;
+    const void* push_data = stretch ? STRETCH : PUSH;
+    const uint32_t push_size = stretch ? sizeof STRETCH : sizeof PUSH;
+    const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                        .pSetLayouts = &dsl, .pushConstantRangeCount = push ? 1 : 0,
                                        .pPushConstantRanges = &push_range};
@@ -488,7 +500,7 @@ int main(int argc, char** argv) {
         vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
-        if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
+        if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size, push_data);
         for (uint32_t l = 0; l < layers; l++) {
             if (indexed) vkCmdDrawIndexed(cb, count, instances, 0, 0, 0);
             else vkCmdDraw(cb, count, instances, 0, 0);

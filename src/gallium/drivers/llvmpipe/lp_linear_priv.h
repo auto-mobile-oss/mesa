@@ -59,6 +59,10 @@ struct lp_linear_sampler {
       int x, y;                 /* framebuffer position of the next row */
       bool swap_rb, set_alpha;
 
+      /** Per row, t in 1/256 texel, instead of what .t gives at .y. */
+      const int32_t *rows;
+      int32_t row_t[64];
+
       /** Per column, the left texel and the weights of the right one. */
       alignas(16) int32_t column[64];
       alignas(16) uint16_t weight[64 * 4];
@@ -178,6 +182,18 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
                        const float (*dadx)[4],
                        const float (*dady)[4], bool rgba_order,
                        bool exact, const float *subset);
+
+bool
+lp_linear_init_stretch(struct lp_linear_sampler *samp,
+                       const struct lp_sampler_static_state *sampler_state,
+                       const struct lp_jit_texture *texture,
+                       int x0, int y0, int width, int height,
+                       float oow,
+                       const float *a0,
+                       const float *dadx,
+                       const float *dady,
+                       const float *uniforms,
+                       bool rgba_order);
 
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,
