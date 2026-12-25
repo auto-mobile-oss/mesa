@@ -637,7 +637,19 @@ compile_sample_function(struct llvmpipe_context *ctx, struct lp_texture_handle_s
 
    free(sampler_soa);
 
-   return compile_function(ctx, gallivm, function, "sample", needs_caching, cache_key);
+   void *code = compile_function(ctx, gallivm, function, "sample", needs_caching, cache_key);
+   FILE *log = lp_jitlog_begin();
+   if (log) {
+      const struct lp_static_texture_state *t = &texture->static_state;
+      fprintf(log, "S %llx key=%x format=%s res=%s target=%d swizzle=%d%d%d%d pot=%d%d level0=%d wrap=%d%d min=%d mag=%d "
+              "mip=%d norm=%d lodeq=%d aniso=%d\n", (unsigned long long)(uintptr_t)code, sample_key,
+              util_format_short_name(t->format), util_format_short_name(t->res_format), t->target,
+              t->swizzle_r, t->swizzle_g, t->swizzle_b, t->swizzle_a, t->pot_width, t->pot_height, t->level_zero_only,
+              sampler->wrap_s, sampler->wrap_t, sampler->min_img_filter, sampler->mag_img_filter,
+              sampler->min_mip_filter, sampler->normalized_coords, sampler->min_max_lod_equal, sampler->aniso);
+      lp_jitlog_end(log);
+   }
+   return code;
 }
 
 static void *
