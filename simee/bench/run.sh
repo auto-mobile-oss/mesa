@@ -9,7 +9,8 @@
 # BASE_DIR and NEW_DIR are unpacked lavapipe tarballs (lib64/vulkan/lvp_icd.json). ROUNDS (default 6)
 # must be a multiple of 3. Every round also times quadbench --scaled (bilinear magnification, which
 # the 1:1 frames never filter) with the texture shader, as shader "scaled", and 150 overlapping solid
-# shapes and images like the ones Skia draws (solid.vert, image.vert). After the rounds come
+# shapes and images like the ones Skia draws (solid.vert, image.vert), 4000 glyphs (glyph.vert) and 150
+# scaled 8-bit masks (mask.frag). After the rounds come
 # untimed 1:1 frames. Base and new draw the texture shader on a BGRA8 target ("texture-bgra"),
 # tint.frag, which must take the general path in every build, on an RGBA8 and a BGRA8 target ("tint",
 # "tint-bgra"), and the texture shader blended by a constant alpha ("fade"). New and new-nolinear draw
@@ -37,11 +38,13 @@ glslangValidator -V -o "$out/texture.spv" "$here/texture.frag" >/dev/null
 glslangValidator -V -o "$out/tint.spv" "$here/tint.frag" >/dev/null
 glslangValidator -V -o "$out/push16.spv" "$here/push16.frag" >/dev/null
 glslangValidator -V -o "$out/push3.spv" "$here/push3.frag" >/dev/null
-for s in solid image; do
+for s in solid image glyph; do
   glslangValidator -V -o "$out/$s-vert.spv" "$here/$s.vert" >/dev/null
   glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null
 done
 glslangValidator -V -o "$out/clamp-vert.spv" "$here/clamp.vert" >/dev/null
+glslangValidator -V -o "$out/mask.spv" "$here/mask.frag" >/dev/null
+cp "$out/image-vert.spv" "$out/mask-vert.spv"
 # The environment that runs build $1 (base, new or new-nolinear), into the array envs.
 set_envs() {
   local dir=$new
@@ -54,7 +57,7 @@ set_envs() {
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != image* && $shader != clamp* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -67,12 +70,14 @@ for r in $(seq 1 "$rounds"); do
   # Rotate through the three orders, so over every 3 rounds each build runs once in each slot
   # (first, second, last) and none always runs on a warmer or colder machine.
   for b in ${orders[(r - 1) % 3]}; do
-    for shader in compositor texture scaled solid image; do
+    for shader in compositor texture scaled solid image glyph mask; do
       case $shader in
         compositor) args=("$out/compositor.spv") ;;
         texture) args=("$out/texture.spv" --dump "$out/texture-$b.rgba") ;;
         scaled) args=("$out/texture.spv" --width 1000 --height 1000 --scaled --dump "$out/scaled-$b.rgba") ;;
         solid | image) args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --instances 150 --dump "$out/$shader-$b.rgba") ;;
+        glyph) args=("$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 --dump "$out/glyph-$b.rgba") ;;
+        mask) args=("$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 --dump "$out/mask-$b.rgba") ;;
       esac
       quadbench "$b" "$shader" "${args[@]}"
       echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\", \"round\": $r}" | tee -a "$out/results.jsonl"
@@ -97,6 +102,12 @@ for b in new new-nolinear; do
       --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
     echo "$b, $shader, untimed: $line"
   done
+  quadbench "$b" glyph-bgra "$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 \
+    --frames 1 --warmup 0 --bgra --dump "$out/glyph-bgra-$b.rgba"
+  echo "$b, glyph-bgra, untimed: $line"
+  quadbench "$b" mask-bgra "$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 \
+    --frames 1 --warmup 0 --bgra --dump "$out/mask-bgra-$b.rgba"
+  echo "$b, mask-bgra, untimed: $line"
   quadbench "$b" clamp "$out/image.spv" --width 1000 --height 1000 --scaled --frames 1 --warmup 0 --dump "$out/clamp-$b.rgba"
   echo "$b, clamp, untimed: $line"
   for shader in push16 push16-bgra push3 push3-bgra; do
@@ -125,7 +136,7 @@ for r in rows:
 med = {k: st.median(v) for k, v in m.items()}
 lines = ["| shader | base, ms/frame | new, ms/frame | new-nolinear, ms/frame | new vs base | new vs new-nolinear |",
          "|---|---|---|---|---|---|"]
-for s in ("compositor", "texture", "scaled", "solid", "image"):
+for s in ("compositor", "texture", "scaled", "solid", "image", "glyph", "mask"):
     b, n, nl = med[("base", s)], med[("new", s)], med[("new-nolinear", s)]
     lines.append(f"| {s} | {b:.2f} | {n:.2f} | {nl:.2f} | {100 * (n / b - 1):+.0f}% | {100 * (n / nl - 1):+.0f}% |")
 lines.append("")
@@ -154,6 +165,10 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("solid shapes", "solid", 0, ("new",), "new-nolinear"),
           ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
           ("images", "image", 2, ("new",), "new-nolinear"),
+          ("glyphs", "glyph", 0, ("new",), "new-nolinear"),
+          ("glyphs, BGRA8 target", "glyph-bgra", 0, ("new",), "new-nolinear"),
+          ("masks", "mask", 2, ("new",), "new-nolinear"),
+          ("masks, BGRA8 target", "mask-bgra", 2, ("new",), "new-nolinear"),
           ("clamped 2:1 image", "clamp", 2, ("new",), "new-nolinear"),
           ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear")]
 for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "push3")):
@@ -176,7 +191,8 @@ lines += ["", "FAIL: too far from the general path: " + ", ".join(over) + "." if
           "Every frame is as close to the general path's as allowed."]
 slow = False
 lines.append("")
-for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", "solid"), ("images", "image")):
+for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", "solid"), ("images", "image"),
+                     ("glyphs", "glyph"), ("masks", "mask")):
     ratio = med[("new", shader)] / med[("new-nolinear", shader)]
     ok = ratio <= 0.7
     slow |= not ok

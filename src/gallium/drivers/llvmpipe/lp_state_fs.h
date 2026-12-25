@@ -207,10 +207,13 @@ struct lp_fragment_shader
 
    struct lp_linear_handle linear_tex, linear_samp;
 
-   /* For is_handle_copy: the flat input that multiplies the texel, and the
+   /* For is_handle_copy: the input that multiplies the texel, and the flat
     * one that bounds the texcoord (min s, min t, max s, max t), or -1.
     */
    int linear_tint, linear_subset;
+
+   /* For is_handle_copy: all four channels are the texel's red. */
+   bool linear_mask;
 
    struct util_shader_variant_list variants;
 

@@ -90,6 +90,7 @@ struct lp_linear_tint {
    struct lp_linear_elem *texels;
    int width;
    float color[4];              /* in the texels' channel order */
+   uint32_t white;              /* a texel of all ones times the color */
 
    alignas(16) uint32_t row[64];
 };
@@ -181,7 +182,7 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,
                     struct lp_linear_elem *texels, int width,
-                    const float color[4], bool rgba_order);
+                    const float color[4], bool rgba_order, bool mask);
 
 
 bool
@@ -189,7 +190,7 @@ lp_linear_check_fastpath(struct lp_fragment_shader_variant *variant);
 
 bool
 lp_linear_check_sampler(const struct lp_sampler_static_state *sampler,
-                        const struct lp_tgsi_texture_info *tex);
+                        const struct lp_tgsi_texture_info *tex, bool mask);
 
 
 void

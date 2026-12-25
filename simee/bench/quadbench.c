@@ -10,7 +10,7 @@
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
 //             [--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push]
-//             [--query | --query-inside] [--no-check] [--scaled]
+//             [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
@@ -29,6 +29,8 @@
 // times the target's size, magnified onto the target with LINEAR filtering and CLAMP_TO_EDGE, so
 // every pixel is a non-trivial bilinear blend. A frame is that layer once, without the overlay
 // (LAYERS is ignored). There is no expected image, so no max_diff or off_pixels: use --dump.
+// --mask makes that texture R8_UNORM, half of it 0 or 255 in runs like a glyph's. --nearest samples
+// it with NEAREST filtering.
 //
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
@@ -131,12 +133,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
@@ -146,6 +148,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
+        else if (!strcmp(argv[i], "--mask")) mask = 1;
+        else if (!strcmp(argv[i], "--nearest")) nearest = 1;
         else flag = 0;
         if (flag) {
             i--;  // no value
@@ -172,7 +176,7 @@ int main(int argc, char** argv) {
         layers = 1;
         check = 0;
     }
-    if (!width || !height || !layers || !frames || !instances) return 2;
+    if (!width || !height || !layers || !frames || !instances || (mask && !scaled)) return 2;
     // The layer's size: the target's, or SCALE times it for --scaled.
     const double SCALE = 0.73;
     const uint32_t src_width = scaled ? (uint32_t)(width * SCALE) : width;
@@ -206,13 +210,14 @@ int main(int argc, char** argv) {
     const VkExtent3D extent = {width, height, 1};
     const VkExtent3D src_extent = {src_width, src_height, 1};
 
+    const VkFormat formats[3] = {mask ? VK_FORMAT_R8_UNORM : format, target_format, format};
     // The opaque layer (sampled), the target (color attachment) and the translucent overlay (sampled).
     VkImage images[3];
     VkDeviceMemory image_mem[3];
     VkImageView views[3];
     for (int i = 0; i < 3; i++) {
         VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-                                .format = i == 1 ? target_format : format,
+                                .format = formats[i],
                                 .extent = i == 0 ? src_extent : extent, .mipLevels = 1, .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                                 .usage = i != 1 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
@@ -224,7 +229,7 @@ int main(int argc, char** argv) {
         image_mem[i] = bind_memory(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         CHECK(vkBindImageMemory(dev, images[i], image_mem[i], 0));
         VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i],
-                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = i == 1 ? target_format : format,
+                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = formats[i],
                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(dev, &vci, NULL, &views[i]));
     }
@@ -238,6 +243,13 @@ int main(int argc, char** argv) {
             uint32_t h = x * 0x9e3779b1u ^ y * 0x85ebca77u;
             h = (h ^ (h >> 15)) * 0x2c1b3c6du;
             h ^= h >> 13;
+            if (mask) {  // tightly packed bytes
+                uint32_t r = (x / 4) * 0x9e3779b1u ^ (y / 3) * 0x85ebca77u;
+                r = (r ^ (r >> 15)) * 0x2c1b3c6du;
+                r ^= r >> 13;
+                ((uint8_t*)pixels)[(size_t)y * src_width + x] = r & 1 ? h & 0xff : r & 2 ? 0xff : 0;
+                continue;
+            }
             pixels[(size_t)y * src_width + x] =
                 scaled ? 0xff000000u | (h & 0xffffffu)
                        : 0xff000000u | ((y * 255 / height) << 16) | ((x * 255 / width) << 8) | ((x ^ y) & 0xff);
@@ -262,8 +274,9 @@ int main(int argc, char** argv) {
     VkBuffer ibuf = host_buffer(sizeof idx, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, idx, &imem);
     VkBuffer ubuf = host_buffer(sizeof u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &u, &umem);
 
-    VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR,
-                               .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+    VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                               .magFilter = nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+                               .minFilter = nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
                                .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                                .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxAnisotropy = 1.0f,

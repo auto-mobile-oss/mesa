@@ -494,14 +494,14 @@ match_input(const struct lp_fragment_shader *fs, nir_scalar s,
 
 
 /*
- * Match one output channel: the texel's, or that times the same channel of
- * a flat vec4 input.  Sets tint to the input, or -1.
+ * Match output channel chan: the texel's texel_chan, or that times channel
+ * chan of a vec4 input.  Sets tint to the input, or -1.
  */
 static bool
 match_texel(const struct lp_fragment_shader *fs, nir_scalar s,
-            nir_def *texel, unsigned chan, int *tint)
+            nir_def *texel, unsigned texel_chan, unsigned chan, int *tint)
 {
-   const nir_scalar want = nir_get_scalar(texel, chan);
+   const nir_scalar want = nir_get_scalar(texel, texel_chan);
 
    *tint = -1;
    if (nir_scalar_equal(s, want))
@@ -511,13 +511,37 @@ match_texel(const struct lp_fragment_shader *fs, nir_scalar s,
       return false;
 
    for (unsigned i = 0; i < 2; i++) {
+      const nir_scalar other = nir_scalar_chase_alu_src(s, !i);
       unsigned comp;
       if (nir_scalar_equal(nir_scalar_chase_alu_src(s, i), want) &&
-          match_input(fs, nir_scalar_chase_alu_src(s, !i), glsl_vec4_type(),
-                      LP_INTERP_CONSTANT, tint, &comp))
+          (match_input(fs, other, glsl_vec4_type(), LP_INTERP_CONSTANT,
+                       tint, &comp) ||
+           match_input(fs, other, glsl_vec4_type(), LP_INTERP_PERSPECTIVE,
+                       tint, &comp)))
          return comp == chan;
    }
    return false;
+}
+
+
+/*
+ * Match a color that is the texel, or its red in all channels (mask), maybe
+ * times an input.
+ */
+static bool
+match_color(struct lp_fragment_shader *fs, nir_def *color, nir_def *texel,
+            bool mask)
+{
+   for (unsigned i = 0; i < 4; i++) {
+      int tint;
+      if (!match_texel(fs, nir_scalar_resolved(color, i), texel,
+                       mask ? 0 : i, i, &tint) ||
+          (i && tint != fs->linear_tint))
+         return false;
+      fs->linear_tint = tint;
+   }
+   fs->linear_mask = mask;
+   return true;
 }
 
 
@@ -572,12 +596,13 @@ match_texcoord(const struct lp_fragment_shader *fs, nir_scalar s,
  * Match the lavapipe shaders that the linear path takes, which copy a
  * texture with no other effect:
  *
- *    color = texture(sampler, texcoord [, bias]) [* tint];
+ *    color = texture(sampler, texcoord [, bias])[.rrrr] [* tint];
  *
- * where texcoord can be clamped to a rectangle, and that and the tint are
- * flat inputs.  This is most of how Skia draws images.  Any bias will do: it
- * does nothing on the textures that read_linear_texture() accepts, which have
- * one level and one filter.
+ * where texcoord can be clamped to a rectangle, which is a flat input, and the
+ * tint is an input that is flat or has no gradient (lp_fs_linear_run() checks
+ * that).  This is most of how Skia draws images, and with .rrrr glyphs and
+ * other 8-bit masks.  Any bias will do: it does nothing on the textures that
+ * read_linear_texture() accepts, which have one level and one filter.
  *
  * Notes in fs where the descriptors and inputs are, and the texture info that
  * llvmpipe_nir_fn_is_linear_compat() would.
@@ -623,14 +648,9 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
        tex->def.num_components != 4)
       return false;
 
-   for (unsigned i = 0; i < 4; i++) {
-      int tint;
-      if (!match_texel(fs, nir_scalar_resolved(store->src[1].ssa, i),
-                       &tex->def, i, &tint) ||
-          (i && tint != fs->linear_tint))
-         return false;
-      fs->linear_tint = tint;
-   }
+   if (!match_color(fs, store->src[1].ssa, &tex->def, false) &&
+       !match_color(fs, store->src[1].ssa, &tex->def, true))
+      return false;
 
    /* ... of a 2D lookup with no lod, offset, ... */
    const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);

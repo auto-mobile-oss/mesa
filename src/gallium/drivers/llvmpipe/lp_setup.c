@@ -1115,19 +1115,22 @@ read_linear_texture(const struct lp_setup_context *setup,
 
    /* On top of lp_linear_check_sampler(), reject what the linear samplers
     * ignore but the general path honours: they sample one 2D level and layer,
-    * at the start of the image, of plain 32-bit texels, clamped to the edge.
+    * at the start of the image, of plain 32-bit texels, or 8-bit ones for a
+    * mask, clamped to the edge.
     * (Scaled NEAREST can still take the other texel at an exact boundary,
     * which Vulkan's precision allows.)
     */
    return tex->first_level == 0 && tex->last_level == 0 &&
           tex->mip_offsets[0] == 0 && tex->depth == 1 &&
           tex->width && tex->height && tex->row_stride[0] &&
-          lp_linear_check_sampler(&linear->samp, &shader->info.tex[0]) &&
+          lp_linear_check_sampler(&linear->samp, &shader->info.tex[0],
+                                  shader->linear_mask) &&
           (texture->res_target == PIPE_TEXTURE_2D ||
            texture->res_target == PIPE_TEXTURE_2D_ARRAY) &&
           texture->level_zero_only &&
           !texture->tiled &&
-          util_format_get_blocksize(texture->res_format) == 4 &&
+          util_format_get_blocksize(texture->res_format) ==
+             (shader->linear_mask ? 1 : 4) &&
           sampler->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
           sampler->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
           sampler->reduction_mode == PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE &&
