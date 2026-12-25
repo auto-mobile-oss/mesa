@@ -9,6 +9,7 @@
 #define LP_SOLID_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 struct lp_fragment_shader_variant_key;
 struct lp_rast_shader_inputs;
@@ -30,6 +31,10 @@ void
 lp_setup_solid(const struct lp_setup_context *setup,
                struct lp_rast_shader_inputs *inputs,
                const struct u_rect *box);
+
+void
+lp_fill_rows(uint8_t *dst, unsigned stride,
+             unsigned width, unsigned height, uint32_t pixel);
 
 void
 lp_rast_solid_rect(struct lp_rasterizer_task *task,

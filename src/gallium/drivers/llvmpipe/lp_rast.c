@@ -168,6 +168,18 @@ lp_rast_clear_color(struct lp_rasterizer_task *task,
    for (unsigned s = 0; s < scene->cbufs[cbuf].nr_samples; s++) {
       void *map = (char *) scene->cbufs[cbuf].map
          + scene->cbufs[cbuf].sample_stride * s;
+      if (util_format_get_blocksize(format) == 4) {
+         for (unsigned layer = 0; layer < scene->cbufs[cbuf].layer_count;
+              layer++) {
+            lp_fill_rows((uint8_t *)map +
+                         (size_t)layer * scene->cbufs[cbuf].layer_stride +
+                         (size_t)task->y * scene->cbufs[cbuf].stride +
+                         (size_t)task->x * 4,
+                         scene->cbufs[cbuf].stride,
+                         task->width, task->height, uc.ui[0]);
+         }
+         continue;
+      }
       util_fill_box(map,
                     format,
                     scene->cbufs[cbuf].stride,

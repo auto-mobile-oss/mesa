@@ -438,6 +438,21 @@ blend4(__m128i src, __m128i dst, __m128i inv_alpha)
 #endif
 
 
+/* The rows of a tile are far apart, so the hardware does not prefetch them:
+ * ask for the one this many rows down.
+ */
+#define PREFETCH_ROWS 4
+
+static inline void
+prefetch_row(const uint8_t *row, unsigned bytes)
+{
+#if defined(__GNUC__)
+   for (unsigned i = 0; i < bytes; i += 64)
+      __builtin_prefetch(row + i, 1);
+#endif
+}
+
+
 static void
 solid_blend(uint8_t *restrict dst, unsigned stride,
             unsigned width, unsigned height, const uint8_t src[4])
@@ -453,6 +468,8 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
 
    for (unsigned y = 0; y < height; y++, dst += stride) {
       unsigned x = 0;
+      if (y + PREFETCH_ROWS < height)
+         prefetch_row(dst + (size_t)PREFETCH_ROWS * stride, width * 4);
 #if UTIL_SSE2_INTRINSICS
       for (; x + 4 <= width; x += 4) {
          const __m128i d = _mm_loadu_si128((const __m128i *)(dst + x * 4));
@@ -467,18 +484,40 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
 }
 
 
+/*
+ * Fill a rectangle with one 32-bit pixel.
+ */
+void
+lp_fill_rows(uint8_t *dst, unsigned stride,
+             unsigned width, unsigned height, uint32_t pixel)
+{
+#if UTIL_SSE2_INTRINSICS
+   const __m128i p = _mm_set1_epi32(pixel);
+#endif
+
+   for (unsigned y = 0; y < height; y++, dst += stride) {
+      uint32_t *restrict row = (uint32_t *)dst;
+      unsigned x = 0;
+
+      if (y + PREFETCH_ROWS < height)
+         prefetch_row(dst + (size_t)PREFETCH_ROWS * stride, width * 4);
+#if UTIL_SSE2_INTRINSICS
+      for (; x + 4 <= width; x += 4)
+         _mm_storeu_si128((__m128i *)&row[x], p);
+#endif
+      for (; x < width; x++)
+         row[x] = pixel;
+   }
+}
+
+
 static void
 solid_fill(uint8_t *dst, unsigned stride,
            unsigned width, unsigned height, const uint8_t src[4])
 {
    uint32_t src32;
    memcpy(&src32, src, 4);
-
-   for (unsigned y = 0; y < height; y++, dst += stride) {
-      uint32_t *restrict row = (uint32_t *)dst;
-      for (unsigned x = 0; x < width; x++)
-         row[x] = src32;
-   }
+   lp_fill_rows(dst, stride, width, height, src32);
 }
 
 
