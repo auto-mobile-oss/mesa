@@ -438,6 +438,12 @@ gallivm_compile_module(struct gallivm_state *gallivm)
                    "[-mattr=<-mattr option(s)>]");
    }
 
+   /* So that perf finds the shader that called a sampling function. */
+   for (LLVMValueRef f = LLVMGetFirstFunction(gallivm->module); f; f = LLVMGetNextFunction(f)) {
+      if (!LLVMIsDeclaration(f))
+         LLVMAddTargetDependentFunctionAttr(f, "frame-pointer", "all");
+   }
+
    lp_passmgr_run(gallivm->passmgr,
                   gallivm->module,
                   LLVMGetExecutionEngineTargetMachine(gallivm->engine),
@@ -523,6 +529,13 @@ gallivm_jit_function(struct gallivm_state *gallivm,
    code = LLVMGetPointerToGlobal(gallivm->engine, func);
    assert(code);
    jit_func = pointer_to_func(code);
+
+   FILE *log = lp_jitlog_begin();
+   if (log) {
+      fprintf(log, "F %lld %llx %s %s\n", (long long)os_time_get_nano(), (unsigned long long)(uintptr_t)code,
+              gallivm->module_name ? gallivm->module_name : "?", func_name);
+      lp_jitlog_end(log);
+   }
 
    if (gallivm_debug & GALLIVM_DEBUG_PERF) {
       int64_t time_end = os_time_get();
