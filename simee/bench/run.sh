@@ -45,11 +45,22 @@ done
 glslangValidator -V -o "$out/clamp-vert.spv" "$here/clamp.vert" >/dev/null
 glslangValidator -V -o "$out/mask.spv" "$here/mask.frag" >/dev/null
 cp "$out/image-vert.spv" "$out/mask-vert.spv"
-# The same quads, for quadbench --batch.
+# The same quads, for quadbench --batch and --loose. The glyphs leave out those with samples on texel
+# boundaries, where two triangles and one rectangle may round to either side. Of 16 loose quads, one
+# has other texcoords in its second triangle, so it is no rectangle, and one is a sliver.
 for shader in image glyph; do
   sed -e 's/gl_VertexIndex == 3/gl_VertexIndex % 4 == 3/' -e 's/gl_InstanceIndex/gl_VertexIndex \/ 4/' \
-    "$here/$shader.vert" >"$out/batch$shader.vert"
-  glslangValidator -V -o "$out/batch$shader-vert.spv" "$out/batch$shader.vert" >/dev/null
+    -e 's/ == [24]) p +=/ == 16) p +=/' "$here/$shader.vert" >"$out/batch$shader.vert"
+  {
+    sed -e 's/gl_VertexIndex % 4 == 3/gl_VertexIndex % 6 == 4/' -e 's/gl_VertexIndex \/ 4/gl_VertexIndex \/ 6/' \
+      -e '$d' "$out/batch$shader.vert"
+    echo '    if (i % 16 == 6 && gl_VertexIndex % 6 >= 3) uv += 32.0 / 730.0;'
+    echo '    if (i % 16 == 9) gl_Position.y = gl_Position.x * 1.7 + 0.1;'
+    echo '}'
+  } >"$out/loose$shader.vert"
+  for list in batch loose; do
+    glslangValidator -V -o "$out/$list$shader-vert.spv" "$out/$list$shader.vert" >/dev/null
+  done
 done
 # glyph.frag with other colors: the whole texel, no tint, and one that no fast path takes.
 glyph_frag() {
@@ -59,19 +70,21 @@ glyph_frag() {
 glyph_frag glyph-texel "color * texture(texSampler, uv, -0.475)"
 glyph_frag glyph-plain "texture(texSampler, uv, -0.475).rrrr"
 glyph_frag glyph-swizzle "color.bgra * texture(texSampler, uv, -0.475).r"
-# The environment that runs build $1 (base, new or new-nolinear), into the array envs.
+# The environment that runs build $1 (base, new, new-nolinear or new-norect), into the array envs.
 set_envs() {
   local dir=$new
   [[ $1 == base ]] && dir=$base
   envs=("VK_DRIVER_FILES=$dir/lib64/vulkan/lvp_icd.json" "VK_ICD_FILENAMES=$dir/lib64/vulkan/lvp_icd.json")
   # LP_PERF takes flag names, not numbers: no_rast_linear is PERF_NO_RAST_LINEAR (0x100).
   if [[ $1 == new-nolinear ]]; then envs+=("LP_PERF=no_rast_linear,no_solid"); fi
+  # Each triangle by itself, too: what the shapes that become rectangles are compared with.
+  if [[ $1 == new-norect ]]; then envs+=("LP_PERF=no_rast_linear,no_solid,no_rect"); fi
 }
 # Run quadbench on build $1, shader $2, with the arguments that follow; its JSON goes into line.
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != batch* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -131,6 +144,16 @@ for b in new new-nolinear; do
   quadbench "$b" mask-bgra "$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 \
     --frames 1 --warmup 0 --bgra --dump "$out/mask-bgra-$b.rgba"
   echo "$b, mask-bgra, untimed: $line"
+  quadbench "$b" clamp "$out/image.spv" --width 1000 --height 1000 --scaled --frames 1 --warmup 0 --dump "$out/clamp-$b.rgba"
+  echo "$b, clamp, untimed: $line"
+  for shader in push16 push16-bgra push3 push3-bgra; do
+    args=("$out/${shader%-bgra}.spv" --frames 1 --warmup 0 --push --no-check --dump "$out/$shader-$b.rgba")
+    [[ $shader != *-bgra ]] || args+=(--bgra)
+    quadbench "$b" "$shader" "${args[@]}"
+    echo "$b, $shader, untimed: $line"
+  done
+done
+for b in new new-nolinear new-norect; do
   # The shapes Android draws: strips, and lists longer than llvmpipe takes at once.
   for shader in mask image; do
     for shape in strip strip-indexed; do
@@ -140,19 +163,12 @@ for b in new new-nolinear; do
       echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader-$shape\"}" | tee -a "$out/shapes.jsonl"
     done
   done
-  for shader in glyph image; do
-    args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --frames 20 --warmup 2 --batch)
-    if [[ $shader == glyph ]]; then args+=(--mask --nearest --instances 4000); else args+=(--instances 351); fi
-    quadbench "$b" "batch$shader" "${args[@]}" --dump "$out/batch$shader-$b.rgba"
-    echo "${line%\}}, \"build\": \"$b\", \"shader\": \"batch$shader\"}" | tee -a "$out/shapes.jsonl"
-  done
-  quadbench "$b" clamp "$out/image.spv" --width 1000 --height 1000 --scaled --frames 1 --warmup 0 --dump "$out/clamp-$b.rgba"
-  echo "$b, clamp, untimed: $line"
-  for shader in push16 push16-bgra push3 push3-bgra; do
-    args=("$out/${shader%-bgra}.spv" --frames 1 --warmup 0 --push --no-check --dump "$out/$shader-$b.rgba")
-    [[ $shader != *-bgra ]] || args+=(--bgra)
-    quadbench "$b" "$shader" "${args[@]}"
-    echo "$b, $shader, untimed: $line"
+  for shader in batchglyph batchimage looseglyph looseimage; do
+    # Five letters of the list's kind, then the fragment shader.
+    args=("$out/${shader:5}.spv" --width 1000 --height 1000 --scaled --frames 20 --warmup 2 "--${shader:0:5}")
+    if [[ $shader == *glyph ]]; then args+=(--mask --nearest --instances 4000); else args+=(--instances 351); fi
+    quadbench "$b" "$shader" "${args[@]}" --dump "$out/$shader-$b.rgba"
+    echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\"}" | tee -a "$out/shapes.jsonl"
   done
 done
 : >"$out/queries.jsonl"
@@ -211,12 +227,14 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("glyphs, red of an RGBA8 texture", "glyph-red", 0, ("new",), "new-nolinear"),
           ("masks", "mask", 2, ("new",), "new-nolinear"),
           ("masks, BGRA8 target", "mask-bgra", 2, ("new",), "new-nolinear"),
-          ("masks, strips", "mask-strip", 2, ("new",), "new-nolinear"),
-          ("masks, indexed strips", "mask-strip-indexed", 2, ("new",), "new-nolinear"),
-          ("images, strips", "image-strip", 2, ("new",), "new-nolinear"),
-          ("images, indexed strips", "image-strip-indexed", 2, ("new",), "new-nolinear"),
-          ("glyphs, one list", "batchglyph", 0, ("new",), "new-nolinear"),
-          ("images, one list", "batchimage", 2, ("new",), "new-nolinear"),
+          ("masks, strips", "mask-strip", 2, ("new", "new-nolinear"), "new-norect"),
+          ("masks, indexed strips", "mask-strip-indexed", 2, ("new", "new-nolinear"), "new-norect"),
+          ("images, strips", "image-strip", 2, ("new", "new-nolinear"), "new-norect"),
+          ("images, indexed strips", "image-strip-indexed", 2, ("new", "new-nolinear"), "new-norect"),
+          ("glyphs, one list", "batchglyph", 1, ("new", "new-nolinear"), "new-norect"),
+          ("glyphs, one list without indices", "looseglyph", 1, ("new", "new-nolinear"), "new-norect"),
+          ("images, one list without indices", "looseimage", 2, ("new", "new-nolinear"), "new-norect"),
+          ("images, one list", "batchimage", 2, ("new", "new-nolinear"), "new-norect"),
           ("clamped 2:1 image", "clamp", 2, ("new",), "new-nolinear"),
           ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear")]
 for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "push3")):
@@ -248,11 +266,11 @@ for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", 
                  f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
 shapes = {(r["shader"], r["build"]): r["ms_p50"] for r in map(json.loads, open(f"{sys.argv[3]}/shapes.jsonl"))}
 for shader in sorted({s for s, _ in shapes}):
-    ratio = shapes[shader, "new"] / shapes[shader, "new-nolinear"]
+    ratio = shapes[shader, "new"] / shapes[shader, "new-norect"]
     ok = ratio <= 0.7
     slow |= not ok
     lines.append(f"{'' if ok else 'FAIL: '}The {shader} frame {'takes' if ok else 'does not take'} the fast path: "
-                 f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
+                 f"new is {ratio:.2f} x new-norect, allowed 0.70.")
 lines += ["", "Occlusion query over three render passes, or inside one, new build:", ""]
 for q in map(json.loads, open(f"{sys.argv[3]}/queries.jsonl")):
     ok = q["samples"] == q["samples_want"]

@@ -34,7 +34,8 @@
 //
 // A quad is a list of two indexed triangles. --strip draws it as a strip of four vertices, and
 // --strip-indexed as one with indices. --batch draws the N quads of --instances as one list, as
-// Skia draws text, for a vertex shader that takes the instance from gl_VertexIndex / 4.
+// Skia draws text, for a vertex shader that takes the instance from gl_VertexIndex / 4. --loose does
+// so without indices, six vertices to a quad, and leaves out the last triangle.
 //
 // The driver is whatever the Vulkan loader picks (VK_DRIVER_FILES). Build: cc -O2 quadbench.c
 // -lvulkan -lm. Exit 1 on any Vulkan error, 2 on bad arguments.
@@ -137,13 +138,13 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
     int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0;
-    int strip = 0, indexed = 1, batch = 0;
+    int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
@@ -158,6 +159,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--strip")) strip = 1, indexed = 0;
         else if (!strcmp(argv[i], "--strip-indexed")) strip = 1;
         else if (!strcmp(argv[i], "--batch")) batch = 1;
+        else if (!strcmp(argv[i], "--loose")) batch = loose = 1, indexed = 0;
         else flag = 0;
         if (flag) {
             i--;  // no value
@@ -276,7 +278,8 @@ int main(int argc, char** argv) {
 
     struct vert { float pos[2], tex[2]; } verts[4] = {{{-1, -1}, {0, 0}}, {{1, -1}, {1, 0}}, {{1, 1}, {1, 1}}, {{-1, 1}, {0, 1}}};
     uint16_t idx[6] = {0, 1, 2, 2, 3, 0};
-    const uint32_t quads = batch ? instances : 1, corners = strip ? 4 : 6;
+    const uint32_t quads = batch ? instances : 1, corners = strip ? 4 : 6, own = loose ? 6 : 4;
+    const uint32_t count = quads * corners - (loose ? 3 : 0);
     if (batch) instances = 1;
     if (strip) {
         // Vertices 0, 1, 3, 2 are the strip; without indices, the vertices are in that order.
@@ -288,16 +291,16 @@ int main(int argc, char** argv) {
             verts[2] = last;
         }
     }
-    struct vert* all_verts = malloc(quads * sizeof verts);
+    struct vert* all_verts = malloc(quads * own * sizeof verts[0]);
     uint16_t* all_idx = malloc(quads * sizeof idx);
     for (uint32_t q = 0; q < quads; q++) {
-        memcpy(all_verts + q * 4, verts, sizeof verts);
+        for (uint32_t i = 0; i < own; i++) all_verts[q * own + i] = verts[loose ? idx[i] : i];
         for (int i = 0; i < 6; i++) all_idx[q * 6 + i] = (uint16_t)(q * 4 + idx[i]);
     }
     struct ubo u = {.mode = {2, 0, 0, 0}, .alpha = {1, 1, 1, 1}};  // HWC2_COMPOSITION_DEVICE, opaque
     for (int i = 0; i < 4; i++) u.pos[i * 5] = u.tex[i * 5] = u.color[i * 5] = 1.0f;
     VkDeviceMemory vmem, imem, umem;
-    VkBuffer vbuf = host_buffer(quads * sizeof verts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, all_verts, &vmem);
+    VkBuffer vbuf = host_buffer(quads * own * sizeof verts[0], VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, all_verts, &vmem);
     VkBuffer ibuf = host_buffer(quads * sizeof idx, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, all_idx, &imem);
     free(all_verts);
     free(all_idx);
@@ -484,13 +487,13 @@ int main(int argc, char** argv) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
         if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
         for (uint32_t l = 0; l < layers; l++) {
-            if (indexed) vkCmdDrawIndexed(cb, quads * corners, instances, 0, 0, 0);
-            else vkCmdDraw(cb, corners, instances, 0, 0);
+            if (indexed) vkCmdDrawIndexed(cb, count, instances, 0, 0, 0);
+            else vkCmdDraw(cb, count, instances, 0, 0);
         }
         if (!scaled) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
-            if (indexed) vkCmdDrawIndexed(cb, quads * corners, instances, 0, 0, 0);
-            else vkCmdDraw(cb, corners, instances, 0, 0);
+            if (indexed) vkCmdDrawIndexed(cb, count, instances, 0, 0, 0);
+            else vkCmdDraw(cb, count, instances, 0, 0);
         }
         if (inside) vkCmdEndQuery(cb, qpool, 0);
         vkCmdEndRenderPass(cb);

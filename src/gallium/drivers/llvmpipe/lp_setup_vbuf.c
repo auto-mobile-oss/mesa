@@ -36,6 +36,7 @@
  */
 
 
+#include "lp_debug.h"
 #include "lp_setup_context.h"
 #include "lp_context.h"
 #include "draw/draw_vbuf.h"
@@ -148,23 +149,6 @@ get_vert(const void *vertex_buffer, int index, int stride)
 }
 
 
-static inline void
-rect(struct lp_setup_context *setup,
-     const float (*v0)[4],
-     const float (*v1)[4],
-     const float (*v2)[4],
-     const float (*v3)[4],
-     const float (*v4)[4],
-     const float (*v5)[4])
-{
-   if (!setup->permit_linear_rasterizer ||
-       !setup->rect(setup, v0, v1, v2, v3, v4, v5)) {
-      setup->triangle(setup, v0, v1, v2);
-      setup->triangle(setup, v3, v4, v5);
-   }
-}
-
-
 static bool
 same_pos(const float (*a)[4], const float (*b)[4])
 {
@@ -193,7 +177,7 @@ same_inputs(const struct lp_setup_variant_key *key, bool flat,
 
 
 /*
- * Can two triangles with flat inputs be one rectangle?  They must agree on
+ * Can two triangles be one rectangle, as far as their inputs go?  They must agree on
  * those at all vertices, as it doesn't matter then which vertex they come from,
  * and on the others where they share a vertex, as the rectangle has one there.
  */
@@ -227,20 +211,27 @@ try_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
 {
    /* Rectangles aren't counted in c_primitives. */
    return setup->permit_linear_rasterizer &&
+          !(LP_PERF & PERF_NO_RECT) &&
           !llvmpipe_context(setup->pipe)->active_statistics_queries &&
-          (!setup->setup.variant->key.uses_constant_interp ||
-           can_pair(setup, v)) &&
+          can_pair(setup, v) &&
           setup->rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
 }
 
 
-/* Two triangles of a list that has flat inputs. */
 static void
-flat_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
+rect(struct lp_setup_context *setup,
+     const float (*v0)[4],
+     const float (*v1)[4],
+     const float (*v2)[4],
+     const float (*v3)[4],
+     const float (*v4)[4],
+     const float (*v5)[4])
 {
+   const float (*const v[6])[4] = { v0, v1, v2, v3, v4, v5 };
+
    if (!try_rect(setup, v)) {
-      setup->triangle(setup, v[0], v[1], v[2]);
-      setup->triangle(setup, v[3], v[4], v[5]);
+      setup->triangle(setup, v0, v1, v2);
+      setup->triangle(setup, v3, v4, v5);
    }
 }
 
@@ -327,9 +318,6 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
    if (!lp_setup_update_state(setup, true))
       return;
 
-   const bool uses_constant_interp =
-      setup->setup.variant->key.uses_constant_interp;
-
    switch (setup->prim) {
    case MESA_PRIM_POINTS:
       for (i = 0; i < nr; i++) {
@@ -368,19 +356,7 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && uses_constant_interp) {
-         for (i = 5; i < nr; i += 6) {
-            const float (*const v[6])[4] = {
-               get_vert(vertex_buffer, indices[i-5], stride),
-               get_vert(vertex_buffer, indices[i-4], stride),
-               get_vert(vertex_buffer, indices[i-3], stride),
-               get_vert(vertex_buffer, indices[i-2], stride),
-               get_vert(vertex_buffer, indices[i-1], stride),
-               get_vert(vertex_buffer, indices[i-0], stride),
-            };
-            flat_rect(setup, v);
-         }
-      } else if (nr % 6 == 0) {
+      if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, indices[i-5], stride),
@@ -576,19 +552,7 @@ lp_setup_draw_arrays(struct vbuf_render *vbr, uint start, uint nr)
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && uses_constant_interp) {
-         for (i = 5; i < nr; i += 6) {
-            const float (*const v[6])[4] = {
-               get_vert(vertex_buffer, i-5, stride),
-               get_vert(vertex_buffer, i-4, stride),
-               get_vert(vertex_buffer, i-3, stride),
-               get_vert(vertex_buffer, i-2, stride),
-               get_vert(vertex_buffer, i-1, stride),
-               get_vert(vertex_buffer, i-0, stride),
-            };
-            flat_rect(setup, v);
-         }
-      } else if (nr % 6 == 0) {
+      if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, i-5, stride),
