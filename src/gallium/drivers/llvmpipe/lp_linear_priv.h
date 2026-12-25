@@ -201,6 +201,10 @@ lp_linear_init_stretch(struct lp_linear_sampler *samp,
                        const float *uniforms,
                        bool rgba_order);
 
+const uint8_t *
+lp_linear_get_rows(const struct lp_linear_elem *elem,
+                   const struct lp_linear_sampler *samp, unsigned *stride);
+
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,
                     struct lp_linear_elem *texels, int width,

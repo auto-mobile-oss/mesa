@@ -65,6 +65,7 @@ files_llvmpipe = files(
   'lp_setup_vbuf.c',
   'lp_solid.c',
   'lp_solid.h',
+  'lp_stream.h',
   'lp_stretch.h',
   'lp_state_blend.c',
   'lp_state_clip.c',
