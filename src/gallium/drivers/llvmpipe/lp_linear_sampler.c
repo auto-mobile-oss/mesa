@@ -40,6 +40,7 @@
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
 #include "lp_stretch.h"
+#include "lp_filter.h"
 
 #if UTIL_SSE2_INTRINSICS
 
@@ -1265,6 +1266,94 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
    tint->white = _mm_cvtsi128_si32(tint4(_mm_set1_epi32(~0),
                                          _mm_loadu_ps(tint->color)));
    tint->base.fetch = mask ? fetch_tint_mask : fetch_tint;
+   return true;
+}
+
+
+/* The shader's arithmetic, lp_filter.h, in its order, and then the general
+ * path's conversion to 8 bits.
+ */
+static ALWAYS_INLINE __m128i
+filter4(__m128i texels, const struct lp_linear_tint *tint)
+{
+   const __m128 color = _mm_loadu_ps(tint->color);
+   const __m128 constant = _mm_set1_ps(tint->constant);
+   const __m128 of_alpha = _mm_set1_ps(tint->of_alpha);
+   const __m128 of_texel = _mm_set1_ps(tint->of_texel);
+   const __m128 from_unorm = _mm_set1_ps(1.0f / 255.0f);
+   const __m128 to_unorm = _mm_set1_ps(255.0f);
+   /* as in exact_coord4() */
+   const __m128 round = _mm_set1_ps(12582912.0f);
+   const __m128i round_bits = _mm_set1_epi32(0x4b400000);
+   const __m128i zero = _mm_setzero_si128();
+   const __m128i lo = _mm_unpacklo_epi8(texels, zero);
+   const __m128i hi = _mm_unpackhi_epi8(texels, zero);
+   __m128i p[4] = {
+      _mm_unpacklo_epi16(lo, zero), _mm_unpackhi_epi16(lo, zero),
+      _mm_unpacklo_epi16(hi, zero), _mm_unpackhi_epi16(hi, zero),
+   };
+
+   for (unsigned j = 0; j < 4; j++) {
+      const __m128 t = _mm_mul_ps(_mm_cvtepi32_ps(p[j]), from_unorm);
+      const __m128 a = _mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 3, 3, 3));
+      __m128 f = _mm_mul_ps(color, _mm_add_ps(constant,
+                                              _mm_mul_ps(of_alpha, a)));
+      f = _mm_add_ps(f, _mm_mul_ps(t, of_texel));
+      f = _mm_min_ps(_mm_max_ps(f, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+      f = _mm_mul_ps(f, to_unorm);
+      p[j] = _mm_sub_epi32(_mm_castps_si128(_mm_add_ps(f, round)),
+                           round_bits);
+   }
+   return _mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
+                           _mm_packs_epi32(p[2], p[3]));
+}
+
+
+/* Much of an icon is clear. */
+static const uint32_t *
+fetch_filter(struct lp_linear_elem *elem)
+{
+   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
+   const uint32_t *texels = tint->texels->fetch(tint->texels);
+   const __m128i clear = _mm_set1_epi32(tint->clear);
+
+   for (int i = 0; i < tint->width; i += 4) {
+      const __m128i t = _mm_loadu_si128((const __m128i *)&texels[i]);
+      const __m128i is_clear = _mm_cmpeq_epi32(t, _mm_setzero_si128());
+      _mm_store_si128((__m128i *)&tint->row[i],
+                      _mm_movemask_epi8(is_clear) == 0xffff ?
+                      clear : filter4(t, tint));
+   }
+   return tint->row;
+}
+
+
+/* Returns false if a uniform is not an ordinary number, or if it would make
+ * the difference between a filtered texel and the general path's, at most
+ * 1/255, more than twice as large.
+ */
+bool
+lp_linear_init_filter(struct lp_linear_tint *tint,
+                      struct lp_linear_elem *texels, int width,
+                      const float *uniforms, bool rgba_order)
+{
+   const float *color = &uniforms[LP_FILTER_COLOR];
+   const float *factors = &uniforms[LP_FILTER_FACTORS];
+
+   tint->constant = factors[0];
+   tint->of_alpha = factors[2];
+   tint->of_texel = factors[1] + factors[3] * color[3];
+   for (unsigned i = 0; i < 4; i++) {
+      /* NaN fails too. */
+      if (!(fabsf(color[i]) <= 1024.0f && fabsf(factors[i]) <= 1024.0f &&
+            fabsf(color[i] * tint->of_alpha) + fabsf(tint->of_texel) <= 2.0f))
+         return false;
+      tint->color[rgba_order || i == 3 ? i : 2 - i] = color[i];
+   }
+   tint->texels = texels;
+   tint->width = width;
+   tint->clear = _mm_cvtsi128_si32(filter4(_mm_setzero_si128(), tint));
+   tint->base.fetch = fetch_filter;
    return true;
 }
 
