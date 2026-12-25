@@ -220,6 +220,11 @@ struct lp_fragment_shader
    /* For is_handle_copy: all four channels are the texel's red. */
    bool linear_mask;
 
+   /* For is_handle_copy: the texcoord is warped by Android's stretch effect,
+    * with the uniforms in constant buffer 0 (lp_stretch.h).
+    */
+   bool linear_stretch;
+
    struct util_shader_variant_list variants;
 
    struct draw_fragment_shader *draw_data;

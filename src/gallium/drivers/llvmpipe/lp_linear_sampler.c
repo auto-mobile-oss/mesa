@@ -38,6 +38,7 @@
 #include "lp_debug.h"
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
+#include "lp_stretch.h"
 
 #if UTIL_SSE2_INTRINSICS
 
@@ -491,16 +492,8 @@ fetch_clamp_linear_bgra(struct lp_linear_elem *elem)
  * positions in row y.  Interpolates in the general path's order.
  */
 static ALWAYS_INLINE __m128i
-exact_coord4(const struct lp_linear_coord *coord, __m128 x4, int y)
+exact_round4(__m128 a)
 {
-   __m128 a = _mm_set1_ps(coord->a0);
-
-   a = _mm_add_ps(a, _mm_mul_ps(_mm_set1_ps(coord->dadx), x4));
-   a = _mm_add_ps(a, _mm_set1_ps(coord->dady * (float)y));
-   a = _mm_mul_ps(a, _mm_set1_ps(coord->scale));
-   a = _mm_min_ps(_mm_max_ps(a, _mm_set1_ps(coord->min)),
-                  _mm_set1_ps(coord->max));
-
    /* Round to nearest even: adding 1.5 * 2^23 leaves the integer in the low
     * mantissa bits, for up to the 16384 texels lp_linear_init_sampler()
     * admits.  sse2neon's _mm_cvtps_epi32() reads the rounding mode each time.
@@ -510,10 +503,34 @@ exact_coord4(const struct lp_linear_coord *coord, __m128 x4, int y)
 }
 
 
+static ALWAYS_INLINE __m128i
+exact_coord4(const struct lp_linear_coord *coord, __m128 x4, int y)
+{
+   __m128 a = _mm_set1_ps(coord->a0);
+
+   a = _mm_add_ps(a, _mm_mul_ps(_mm_set1_ps(coord->dadx), x4));
+   a = _mm_add_ps(a, _mm_set1_ps(coord->dady * (float)y));
+   a = _mm_mul_ps(a, _mm_set1_ps(coord->scale));
+   a = _mm_min_ps(_mm_max_ps(a, _mm_set1_ps(coord->min)),
+                  _mm_set1_ps(coord->max));
+   return exact_round4(a);
+}
+
+
 static inline int
 exact_coord(const struct lp_linear_coord *coord, int x, int y)
 {
    return _mm_cvtsi128_si32(exact_coord4(coord, _mm_set1_ps((float)x), y));
+}
+
+
+/* t of the next row. */
+static ALWAYS_INLINE int
+exact_next_t(struct lp_linear_sampler *samp)
+{
+   if (samp->exact.rows)
+      return *samp->exact.rows++;
+   return exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y++);
 }
 
 
@@ -611,7 +628,7 @@ exact_row(struct lp_linear_sampler *samp, bool swap_rb, bool set_alpha)
 {
    const int width = samp->width;
    const int last = samp->texture->height - 1;
-   const int t = exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y++);
+   const int t = exact_next_t(samp);
    const int y0 = CLAMP(t >> 8, 0, last);
    const int y1 = CLAMP((t >> 8) + 1, 0, last);
    const bool one_row = (t & 0xff) == 0 || y0 == y1;
@@ -739,7 +756,7 @@ fetch_exact_mask(struct lp_linear_elem *elem)
 {
    struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
    const int last = samp->texture->height - 1;
-   const int t = exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y++);
+   const int t = exact_next_t(samp);
    const int y0 = CLAMP(t >> 8, 0, last);
    const int y1 = CLAMP((t >> 8) + 1, 0, last);
    const uint8_t *src = exact_stretch_mask(samp, y0, y1);
@@ -767,7 +784,7 @@ fetch_exact_mask(struct lp_linear_elem *elem)
  */
 static void
 init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
-           enum pipe_format format, bool rgba_order)
+           const float *texel_s, enum pipe_format format, bool rgba_order)
 {
    /* Always a texel and its right neighbour, both inside the texture:
     * clamping moves the pair and puts all the weight on one of them.
@@ -777,7 +794,9 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
    for (int i = 0; i < samp->width; i += 4) {
       const __m128i x4 = _mm_add_epi32(_mm_set1_epi32(samp->exact.x + i),
                                        _mm_setr_epi32(0, 1, 2, 3));
-      const __m128i s4 = exact_coord4(s, _mm_cvtepi32_ps(x4), samp->exact.y);
+      const __m128i s4 = texel_s ?
+         exact_round4(_mm_loadu_ps(&texel_s[i])) :
+         exact_coord4(s, _mm_cvtepi32_ps(x4), samp->exact.y);
       __m128i column = _mm_srai_epi32(s4, 8);
       __m128i w = _mm_and_si128(s4, _mm_set1_epi32(0xff));
       const __m128i above = _mm_cmpgt_epi32(column, last);
@@ -1040,6 +1059,100 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
 }
 
 
+/* One axis of the stretch effect: see lp_stretch.h.  In the shader's order. */
+static float
+stretch(const float *uniforms, unsigned axis, float coord)
+{
+   const float distance = uniforms[LP_STRETCH_DISTANCE + axis];
+   const float stretched = uniforms[LP_STRETCH_STRETCHED + axis];
+   const float inverse = uniforms[LP_STRETCH_INVERSE_DISTANCE + axis];
+   const float difference = uniforms[LP_STRETCH_DIFFERENCE + axis];
+   const float amount = uniforms[LP_STRETCH_AMOUNT + axis];
+   const float size = uniforms[LP_STRETCH_SIZE + axis];
+   const float k = uniforms[LP_STRETCH_K];
+   const float p = coord + uniforms[LP_STRETCH_SCROLL + axis];
+
+   if (amount > 0.0f) {
+      if (!(distance >= p))
+         return difference + p;
+      const float d = distance - p;
+      const float e = (1.0f - k) + d * inverse * k;
+      return stretched - d / (1.0f + amount * e);
+   }
+   if (amount < 0.0f) {
+      const float end = size - distance;
+      if (!(p >= end))
+         return p - difference;
+      const float d = p - end;
+      const float e = (1.0f - k) + d * inverse * k;
+      return size - (stretched - d / (1.0f - amount * e));
+   }
+   return p;
+}
+
+
+/*
+ * A sampler for a texture handle whose texcoord the stretch effect warps.
+ * Works out the texel coordinate of each column and row.  a0, dadx and dady
+ * are those of the texcoord.
+ */
+bool
+lp_linear_init_stretch(struct lp_linear_sampler *samp,
+                       const struct lp_sampler_static_state *sampler_state,
+                       const struct lp_jit_texture *texture,
+                       int x0, int y0, int width, int height,
+                       float oow,
+                       const float *a0,
+                       const float *dadx,
+                       const float *dady,
+                       const float *uniforms,
+                       bool rgba_order)
+{
+   const float *matrix = &uniforms[LP_STRETCH_MATRIX];
+   alignas(16) float texel[2][64];
+
+   if (sampler_state->sampler_state.min_img_filter != PIPE_TEX_FILTER_LINEAR ||
+       texture->width < 2 || width > 64 || height > 64)
+      return false;
+
+   /* s must depend on x alone, and t on y. */
+   if (dady[0] != 0.0f || dadx[1] != 0.0f ||
+       matrix[1] != 0.0f || matrix[4] != 0.0f)
+      return false;
+
+   for (unsigned axis = 0; axis < 2; axis++) {
+      const int start = axis ? y0 : x0;
+      const int count = axis ? height : align(width, 4);
+      const float step = axis ? dady[1] : dadx[0];
+      const float scale = matrix[axis * 5];
+      const float offset = matrix[8 + axis];
+      const float size = axis ? texture->height : texture->width;
+
+      for (int i = 0; i < count; i++) {
+         const float coord = (a0[axis] + step * (float)(start + i)) * oow;
+         const float v = (scale * stretch(uniforms, axis, coord) + offset) *
+                         (size * 256.0f);
+         /* NaN fails too. */
+         if (!(fabsf(v) <= 16384.0f * 256.0f))
+            return false;
+         texel[axis][i] = v;
+      }
+   }
+
+   for (int i = 0; i < height; i++)
+      samp->exact.row_t[i] =
+         _mm_cvtsi128_si32(exact_round4(_mm_set1_ps(texel[1][i])));
+   samp->exact.rows = samp->exact.row_t;
+   samp->exact.x = x0;
+   samp->exact.y = y0;
+   samp->texture = texture;
+   samp->width = width;
+   init_exact(samp, NULL, texel[0], sampler_state->texture_state.format,
+              rgba_order);
+   return true;
+}
+
+
 /* XXX: Lots of static-state parameters being passed in here but very
  * little info is extracted from each one.  Consolidate it all down to
  * something succinct in the prepare phase?
@@ -1189,7 +1302,9 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
       if (!exact_is_nearest(samp, &s, height)) {
          if (texture->width < 2)   /* init_exact() pairs up columns */
             return false;
-         init_exact(samp, &s, sampler_state->texture_state.format, rgba_order);
+         samp->exact.rows = NULL;
+         init_exact(samp, &s, NULL, sampler_state->texture_state.format,
+                    rgba_order);
          return true;
       }
       is_nearest = true;

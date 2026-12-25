@@ -39,6 +39,7 @@
 #include "lp_debug.h"
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
+#include "lp_stretch.h"
 
 
 #if UTIL_SSE2_INTRINSICS
@@ -203,7 +204,22 @@ lp_fs_linear_run(const struct lp_rast_state *state,
       //boolean perspective = (info->base.input_interpolate[i] ==
       //                       TGSI_INTERPOLATE_PERSPECTIVE);
 
-      if (!lp_linear_init_sampler(&samp[i], tex_info,
+      if (handles && variant->shader->linear_stretch) {
+         const struct lp_jit_buffer *uniforms =
+            &state->jit_resources.constants[0];
+         const unsigned input = tex_info->coord[0].u.index + 1;
+
+         if (uniforms->num_elements < LP_STRETCH_NUM_UNIFORMS ||
+             !lp_linear_init_stretch(&samp[i], &state->linear.samp,
+                                     &state->linear.tex,
+                                     x, y, width, height, oow,
+                                     a0[input], dadx[input], dady[input],
+                                     uniforms->f, rgba_order)) {
+            if (LP_DEBUG & DEBUG_LINEAR2)
+               debug_printf("  -- init_stretch(%d) failed\n", i);
+            goto fail;
+         }
+      } else if (!lp_linear_init_sampler(&samp[i], tex_info,
                   handles ? &state->linear.samp :
                   lp_fs_variant_key_sampler_idx(&variant->key, samp_unit),
                   handles ? &state->linear.tex :
