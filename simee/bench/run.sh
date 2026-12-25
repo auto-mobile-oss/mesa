@@ -45,6 +45,14 @@ done
 glslangValidator -V -o "$out/clamp-vert.spv" "$here/clamp.vert" >/dev/null
 glslangValidator -V -o "$out/mask.spv" "$here/mask.frag" >/dev/null
 cp "$out/image-vert.spv" "$out/mask-vert.spv"
+# glyph.frag with other colors: the whole texel, no tint, and one that no fast path takes.
+glyph_frag() {
+  sed "s/outColor = .*;/outColor = $2;/" "$here/glyph.frag" >"$out/$1.frag"
+  glslangValidator -V -o "$out/$1.spv" "$out/$1.frag" >/dev/null
+}
+glyph_frag glyph-texel "color * texture(texSampler, uv, -0.475)"
+glyph_frag glyph-plain "texture(texSampler, uv, -0.475).rrrr"
+glyph_frag glyph-swizzle "color.bgra * texture(texSampler, uv, -0.475).r"
 # The environment that runs build $1 (base, new or new-nolinear), into the array envs.
 set_envs() {
   local dir=$new
@@ -105,6 +113,14 @@ for b in new new-nolinear; do
   quadbench "$b" glyph-bgra "$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 \
     --frames 1 --warmup 0 --bgra --dump "$out/glyph-bgra-$b.rgba"
   echo "$b, glyph-bgra, untimed: $line"
+  for shader in glyph-texel glyph-plain glyph-swizzle glyph-red; do
+    # glyph-texel and glyph-red read an RGBA8 texture.
+    args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --nearest --instances 4000 --frames 1 --warmup 0)
+    [[ $shader != glyph-red ]] || args[0]=$out/glyph.spv
+    [[ $shader == glyph-texel || $shader == glyph-red ]] || args+=(--mask)
+    quadbench "$b" "$shader" "${args[@]}" --dump "$out/$shader-$b.rgba"
+    echo "$b, $shader, untimed: $line"
+  done
   quadbench "$b" mask-bgra "$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 \
     --frames 1 --warmup 0 --bgra --dump "$out/mask-bgra-$b.rgba"
   echo "$b, mask-bgra, untimed: $line"
@@ -167,6 +183,10 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("images", "image", 2, ("new",), "new-nolinear"),
           ("glyphs", "glyph", 0, ("new",), "new-nolinear"),
           ("glyphs, BGRA8 target", "glyph-bgra", 0, ("new",), "new-nolinear"),
+          ("glyphs of an RGBA8 texture", "glyph-texel", 0, ("new",), "new-nolinear"),
+          ("glyphs, no color", "glyph-plain", 0, ("new",), "new-nolinear"),
+          ("glyphs, swizzled color", "glyph-swizzle", 0, ("new",), "new-nolinear"),
+          ("glyphs, red of an RGBA8 texture", "glyph-red", 0, ("new",), "new-nolinear"),
           ("masks", "mask", 2, ("new",), "new-nolinear"),
           ("masks, BGRA8 target", "mask-bgra", 2, ("new",), "new-nolinear"),
           ("clamped 2:1 image", "clamp", 2, ("new",), "new-nolinear"),

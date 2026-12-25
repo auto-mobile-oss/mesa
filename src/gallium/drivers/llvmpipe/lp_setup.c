@@ -1117,8 +1117,6 @@ read_linear_texture(const struct lp_setup_context *setup,
     * ignore but the general path honours: they sample one 2D level and layer,
     * at the start of the image, of plain 32-bit texels, or 8-bit ones for a
     * mask, clamped to the edge.
-    * (Scaled NEAREST can still take the other texel at an exact boundary,
-    * which Vulkan's precision allows.)
     */
    return tex->first_level == 0 && tex->last_level == 0 &&
           tex->mip_offsets[0] == 0 && tex->depth == 1 &&

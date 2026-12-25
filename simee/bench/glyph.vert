@@ -1,7 +1,8 @@
 #version 450
 // Instances of a small quad at hashed whole pixels of a 1000x1000 target, each a 1:1 piece of the
 // 730x730 texture, as Skia draws text for glyph.frag: the color is not flat, but the same at every
-// vertex. Each differs in one in 16, one in 16 is rotated, and one in 16 is scaled.
+// vertex. Of 16, one has a color that varies, one is skewed, one is scaled so that samples fall on
+// texel boundaries, one starts half a pixel off, so that they all do, and one has a w other than 1.
 layout(location = 0) in vec2 inPosition;
 layout(location = 1) in vec2 texCoord;
 layout(location = 0) out vec2 uv;
@@ -19,8 +20,9 @@ void main() {
     vec2 size = floor(vec2(rnd(), rnd()) * 20.0) + 4.0;
     vec2 p = floor(vec2(rnd(), rnd()) * 1000.0) - 10.0 + texCoord * size;
     if (i % 16 == 1) p += vec2(texCoord.y, -texCoord.x) * size.x * 0.5;
-    if (i % 16 == 2) p += texCoord * size * 0.6;
-    gl_Position = vec4(p / 500.0 - 1.0, 0, 1);
+    if (i % 16 == 2) p += texCoord * size * 0.5;
+    if (i % 16 == 4) p += 0.5;
+    gl_Position = vec4(p / 500.0 - 1.0, 0, 1) * (i % 16 == 5 ? 3.0 : 1.0);
     uv = (floor(vec2(rnd(), rnd()) * 700.0) + texCoord * size) / 730.0;
     float a = i % 2 == 0 ? 1.0 : rnd();
     color = i % 3 == 0 ? vec4(a) : vec4(vec3(rnd(), rnd(), rnd()) * a, a);

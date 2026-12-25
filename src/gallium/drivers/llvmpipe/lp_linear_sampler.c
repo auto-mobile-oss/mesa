@@ -901,6 +901,40 @@ sampler_is_nearest(const struct lp_linear_sampler *samp,
 }
 
 
+/* Are n texel coordinates in 16.16, from a in steps of d, all clear of the
+ * boundary between two texels?
+ */
+static bool
+nearest_is_clear(int a, int d, int n)
+{
+   /* More than the fixed point coordinates are off by after 64 steps. */
+   const int margin = FIXED16_ONE / 256;
+
+   if (d == 0 || d == FIXED16_ONE || d == -FIXED16_ONE)
+      n = 1;
+   for (int i = 0; i < n; i++, a += d) {
+      const int frac = fixed16_frac(a);
+      if (frac < margin || frac > FIXED16_ONE - margin)
+         return false;
+   }
+   return true;
+}
+
+
+/* Does NEAREST take the texels that the general path does, for certain? */
+static bool
+nearest_is_exact(const struct lp_linear_sampler *samp, int height)
+{
+   if (samp->axis_aligned)
+      return nearest_is_clear(samp->s, samp->dsdx, samp->width) &&
+             nearest_is_clear(samp->t, samp->dtdy, height);
+   if (samp->dsdx == 0 && samp->dtdy == 0)
+      return nearest_is_clear(samp->s, samp->dsdy, height) &&
+             nearest_is_clear(samp->t, samp->dtdx, samp->width);
+   return false;
+}
+
+
 /* Does clamping the texel coordinate dadx * x + dady * y + a0 to min..max
  * leave every pixel of the rectangle on the texel it is on?
  */
@@ -1010,7 +1044,7 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
  * little info is extracted from each one.  Consolidate it all down to
  * something succinct in the prepare phase?
  *
- * exact: texture handles, whose LINEAR filtering must match the general path.
+ * exact: texture handles, which must match the general path.
  * subset: with exact, NULL or what to clamp the texcoord to: min s, min t,
  * max s, max t.
  */
@@ -1161,6 +1195,8 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
       is_nearest = true;
    } else {
       is_nearest = sampler_is_nearest(samp, sampler_state, minify);
+      if (exact && !(is_nearest && nearest_is_exact(samp, height)))
+         return false;
    }
 
    if (!is_nearest) {
