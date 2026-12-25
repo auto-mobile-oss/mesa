@@ -49,6 +49,9 @@
 #include "lp_scene.h"
 #include "lp_screen.h"
 #include "lp_tex_sample.h"
+#include "util/format/u_format.h"
+#include "util/bitscan.h"
+#include "util/u_math.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -74,6 +77,126 @@ const float lp_sample_pos_8x[8][2] = { { 0.5625, 0.3125 },
                                        { 0.6875, 0.9375 },
                                        { 0.9375, 0.0625 } };
 
+/* Trial only: what becomes of each cleared pixel.  In a tile, "wasted" ones
+ * are replaced by an opaque rectangle before anything reads them, "read" ones
+ * are drawn over by something else first, "left" ones stay as cleared.  Of the
+ * wasted, "whole" are in tiles one rectangle covers, "core" in tiles inside
+ * the core of a rounded one.
+ */
+static uint64_t
+row_mask(int x0, int x1)
+{
+   return x1 < x0 ? 0 : (~0ull >> (63 - (x1 - x0))) << x0;
+}
+
+static void
+log_clears(struct lp_scene *scene)
+{
+   unsigned long long px = 0, wasted = 0, read = 0, left = 0, whole = 0, core = 0, same = 0;
+   unsigned color = 0, clear = 0, none = 0;
+   const int w = scene->fb.width, h = scene->fb.height;
+
+   if (!scene->fb.nr_cbufs || !scene->fb.cbufs[0].texture)
+      return;
+
+   for (unsigned ty = 0; ty < scene->tiles_y; ty++) {
+      for (unsigned tx = 0; tx < scene->tiles_x; tx++) {
+         const struct cmd_bin *bin = lp_scene_get_bin(scene, tx, ty);
+         const struct lp_rast_state *state = NULL;
+         const int x0 = tx * TILE_SIZE, y0 = ty * TILE_SIZE;
+         const int tw = MIN2(TILE_SIZE, w - x0), th = MIN2(TILE_SIZE, h - y0);
+         uint64_t todo[TILE_SIZE] = {0};
+         bool cleared = false;
+
+         if (tw <= 0 || th <= 0)
+            continue;
+
+         for (const struct cmd_block *b = bin->head; b; b = b->next) {
+            for (unsigned k = 0; k < b->count; k++) {
+               const struct lp_rast_shader_inputs *in = NULL;
+               struct u_rect r = { .x0 = x0, .x1 = x0 + tw - 1, .y0 = y0, .y1 = y0 + th - 1 };
+               switch (b->cmd[k]) {
+               case LP_RAST_OP_CLEAR_COLOR:
+                  if (cleared) {
+                     for (int y = 0; y < th; y++)
+                        wasted += util_bitcount64(todo[y]);
+                  }
+                  cleared = true;
+                  px += tw * th;
+                  for (int y = 0; y < th; y++)
+                     todo[y] = row_mask(0, tw - 1);
+                  color = b->arg[k].clear_rb->color_val.ui[0];
+                  continue;
+               case LP_RAST_OP_SET_STATE:
+                  state = b->arg[k].set_state;
+                  continue;
+               case LP_RAST_OP_CLEAR_ZSTENCIL:
+               case LP_RAST_OP_BEGIN_QUERY:
+               case LP_RAST_OP_END_QUERY:
+                  continue;
+               case LP_RAST_OP_SHADE_TILE:
+               case LP_RAST_OP_SHADE_TILE_OPAQUE:
+               case LP_RAST_OP_BLIT:
+                  in = b->arg[k].shade_tile;
+                  break;
+               case LP_RAST_OP_RECTANGLE:
+                  in = &b->arg[k].rectangle->inputs;
+                  r = b->arg[k].rectangle->box;
+                  r.x0 = MAX2(r.x0, x0);
+                  r.y0 = MAX2(r.y0, y0);
+                  r.x1 = MIN2(r.x1, x0 + tw - 1);
+                  r.y1 = MIN2(r.y1, y0 + th - 1);
+                  break;
+               default:
+                  break;
+               }
+
+               const bool full = r.x0 == x0 && r.y0 == y0 &&
+                                 r.x1 == x0 + tw - 1 && r.y1 == y0 + th - 1;
+               const bool in_core = in && full && in->core == LP_SOLID_FILL &&
+                                    lp_rast_is_core(in, x0, y0, tw, th);
+               const bool opaque = in && ((state && state->variant->opaque) ||
+                                          in->solid == LP_SOLID_FILL || in_core);
+               unsigned n = 0;
+               for (int y = r.y0; y <= r.y1; y++) {
+                  const uint64_t m = row_mask(r.x0 - x0, r.x1 - x0) & todo[y - y0];
+                  n += util_bitcount64(m);
+                  todo[y - y0] &= ~m;
+               }
+               if (!opaque) {
+                  read += n;
+               } else {
+                  wasted += n;
+                  if (in_core)
+                     core += n;
+                  else if (full)
+                     whole += n;
+                  if (in->solid && !memcmp(in->solid_color, &color, 4))
+                     same += n;
+               }
+            }
+         }
+         if (cleared)
+            clear++;
+         else if (bin->head)
+            none++;
+         for (int y = 0; y < th; y++)
+            left += util_bitcount64(todo[y]);
+      }
+   }
+
+   FILE *f = lp_jitlog_begin();
+   if (!f)
+      return;
+   fprintf(f, "C %lld %ux%u %s zs=%d queries=%d linear=%d color=%08x tiles=%u clear=%u noclear=%u "
+           "px=%llu wasted=%llu whole=%llu core=%llu same=%llu read=%llu left=%llu\n",
+           (long long)os_time_get_nano(), w, h, util_format_short_name(scene->fb.cbufs[0].format),
+           scene->fb.zsbuf.texture != NULL, scene->had_queries, scene->permit_linear_rasterizer,
+           color, scene->tiles_x * scene->tiles_y, clear, none, px, wasted, whole, core, same, read, left);
+   lp_jitlog_end(f);
+}
+
+
 /**
  * Begin rasterizing a scene.
  * Called once per scene by one thread.
@@ -87,6 +210,7 @@ lp_rast_begin(struct lp_rasterizer *rast,
    LP_DBG(DEBUG_RAST, "%s\n", __func__);
 
    lp_scene_begin_rasterization(scene);
+   log_clears(scene);
    lp_scene_bin_iter_begin(scene);
 }
 
