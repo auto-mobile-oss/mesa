@@ -205,6 +205,11 @@ struct lp_fragment_shader
    /* The color depends on nothing but inputs and uniforms (lp_solid.c). */
    bool solid;
 
+   /* For solid: the input that holds the edge distance of an antialiased
+    * circle, or -1.
+    */
+   int8_t core_input;
+
    struct lp_linear_handle linear_tex, linear_samp;
 
    /* For is_handle_copy: the input that multiplies the texel, and the flat

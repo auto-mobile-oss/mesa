@@ -9,7 +9,7 @@
 # BASE_DIR and NEW_DIR are unpacked lavapipe tarballs (lib64/vulkan/lvp_icd.json). ROUNDS (default 6)
 # must be a multiple of 3. Every round also times quadbench --scaled (bilinear magnification, which
 # the 1:1 frames never filter) with the texture shader, as shader "scaled", and 150 overlapping solid
-# shapes and images like the ones Skia draws (solid.vert, image.vert), 4000 glyphs (glyph.vert) and 150
+# shapes, rounded edges and images like the ones Skia draws (solid.vert, round.vert, image.vert), 4000 glyphs (glyph.vert) and 150
 # scaled 8-bit masks (mask.frag). After the rounds come
 # untimed 1:1 frames. Base and new draw the texture shader on a BGRA8 target ("texture-bgra"),
 # tint.frag, which must take the general path in every build, on an RGBA8 and a BGRA8 target ("tint",
@@ -39,7 +39,7 @@ glslangValidator -V -o "$out/texture.spv" "$here/texture.frag" >/dev/null
 glslangValidator -V -o "$out/tint.spv" "$here/tint.frag" >/dev/null
 glslangValidator -V -o "$out/push16.spv" "$here/push16.frag" >/dev/null
 glslangValidator -V -o "$out/push3.spv" "$here/push3.frag" >/dev/null
-for s in solid image glyph; do
+for s in solid round image glyph; do
   glslangValidator -V -o "$out/$s-vert.spv" "$here/$s.vert" >/dev/null
   glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null
 done
@@ -85,7 +85,7 @@ set_envs() {
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != round* && $shader != image* && $shader != clamp* && $shader != glyph* && $shader != mask* && $shader != batch* && $shader != loose* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -99,12 +99,12 @@ for r in $(seq 1 "$rounds"); do
   # Rotate through the three orders, so over every 3 rounds each build runs once in each slot
   # (first, second, last) and none always runs on a warmer or colder machine.
   for b in ${orders[(r - 1) % 3]}; do
-    for shader in compositor texture scaled solid image glyph mask; do
+    for shader in compositor texture scaled solid round image glyph mask; do
       case $shader in
         compositor) args=("$out/compositor.spv") ;;
         texture) args=("$out/texture.spv" --dump "$out/texture-$b.rgba") ;;
         scaled) args=("$out/texture.spv" --width 1000 --height 1000 --scaled --dump "$out/scaled-$b.rgba") ;;
-        solid | image) args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --instances 150 --dump "$out/$shader-$b.rgba") ;;
+        solid | round | image) args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --instances 150 --dump "$out/$shader-$b.rgba") ;;
         glyph) args=("$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 --dump "$out/glyph-$b.rgba") ;;
         mask) args=("$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 --dump "$out/mask-$b.rgba") ;;
       esac
@@ -126,11 +126,15 @@ for b in base new; do
   done
 done
 for b in new new-nolinear; do
-  for shader in solid-bgra image-bgra; do
+  for shader in solid-bgra round-bgra image-bgra; do
     quadbench "$b" "$shader" "$out/${shader%-bgra}.spv" --width 1000 --height 1000 --scaled --instances 150 \
       --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
     echo "$b, $shader, untimed: $line"
   done
+  # Not a multiple of 4, so blocks and tiles at the right and bottom are cut off.
+  quadbench "$b" round-cut "$out/round.spv" --width 997 --height 990 --scaled --instances 150 \
+    --frames 1 --warmup 0 --dump "$out/round-cut-$b.rgba"
+  echo "$b, round-cut, untimed: $line"
   quadbench "$b" glyph-bgra "$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 \
     --frames 1 --warmup 0 --bgra --dump "$out/glyph-bgra-$b.rgba"
   echo "$b, glyph-bgra, untimed: $line"
@@ -210,7 +214,7 @@ for r in rows:
 med = {k: st.median(v) for k, v in m.items()}
 lines = ["| shader | base, ms/frame | new, ms/frame | new-nolinear, ms/frame | new vs base | new vs new-nolinear |",
          "|---|---|---|---|---|---|"]
-for s in ("compositor", "texture", "scaled", "solid", "image", "glyph", "mask"):
+for s in ("compositor", "texture", "scaled", "solid", "round", "image", "glyph", "mask"):
     b, n, nl = med[("base", s)], med[("new", s)], med[("new-nolinear", s)]
     lines.append(f"| {s} | {b:.2f} | {n:.2f} | {nl:.2f} | {100 * (n / b - 1):+.0f}% | {100 * (n / nl - 1):+.0f}% |")
 lines.append("")
@@ -239,6 +243,10 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("solid shapes", "solid", 0, ("new",), "new-nolinear"),
           ("six solid shapes on the clear color", "solid-few", 0, ("new",), "base"),
           ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
+          ("rounded edges", "round", 0, ("new",), "new-nolinear"),
+          ("rounded edges, against the release", "round", 0, ("new",), "base"),
+          ("rounded edges, 997x990 target", "round-cut", 0, ("new",), "new-nolinear"),
+          ("rounded edges, BGRA8 target", "round-bgra", 0, ("new",), "new-nolinear"),
           ("images", "image", 2, ("new",), "new-nolinear"),
           ("glyphs", "glyph", 0, ("new",), "new-nolinear"),
           ("glyphs, BGRA8 target", "glyph-bgra", 0, ("new",), "new-nolinear"),
@@ -283,7 +291,8 @@ slow = False
 # path saves. batchglyph, one indexed list as Android draws text, has the usual limit.
 allowed = {"glyph": 0.95, "looseglyph": 0.95}
 lines.append("")
-for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", "solid"), ("images", "image"),
+for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", "solid"),
+                     ("rounded edges", "round"), ("images", "image"),
                      ("glyphs", "glyph"), ("masks", "mask")):
     ratio = med[("new", shader)] / med[("new-nolinear", shader)]
     limit = allowed.get(shader, 0.7)

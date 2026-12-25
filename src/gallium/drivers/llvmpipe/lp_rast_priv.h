@@ -229,7 +229,8 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
                         const struct lp_rast_shader_inputs *inputs,
                         unsigned x, unsigned y)
 {
-   if (inputs->solid) {
+   if (inputs->solid ||
+       (inputs->core && lp_rast_is_core(inputs, x, y, 4, 4))) {
       lp_rast_solid_rect(task, inputs, x, y, 4, 4);
       return;
    }

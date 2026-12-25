@@ -124,6 +124,13 @@ struct lp_rast_blit {
 };
 
 
+enum lp_solid {
+   LP_SOLID_NO = 0,
+   LP_SOLID_BLEND,              /* premultiplied source over */
+   LP_SOLID_FILL,               /* replaces what is there */
+};
+
+
 /**
  * Coefficients necessary to run the shader at a given location.
  * First coefficient is position.
@@ -136,14 +143,16 @@ struct lp_rast_shader_inputs {
    unsigned viewport_index:4;  /* viewport index */
    unsigned layer:11;
    unsigned view_index:14;
-   unsigned stride;             /* how much to advance data between a0, dadx, dady */
-   /* Every pixel is solid_color, in the color buffer's channel order. */
-   enum lp_solid {
-      LP_SOLID_NO = 0,
-      LP_SOLID_BLEND,              /* premultiplied source over */
-      LP_SOLID_FILL,               /* replaces what is there */
-   } solid;
+   unsigned stride:16;          /* how much to advance data between a0, dadx, dady */
+   /* An enum lp_solid.  solid: every pixel is solid_color, in the color
+    * buffer's channel order.  core: only those are where the edge distance,
+    * the first two channels of attribute core_attr, is within core_limit.
+    */
+   unsigned solid:2;
+   unsigned core:2;
+   unsigned core_attr:8;
    uint8_t solid_color[4];
+   float core_limit;            /* squared */
    /* followed by a0, dadx, dady and planes[] */
 };
 

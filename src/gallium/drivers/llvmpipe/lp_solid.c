@@ -15,7 +15,15 @@
  * Run such a shader on one 4x4 block at setup, and let the rasterizer fill
  * or blend that color, instead of running it on each block of the primitive.
  * The arithmetic is the shader's own, so the pixels are the same.
+ *
+ * Where the edge distance does vary, as in the corners and along the sides,
+ * the shader's coverage is still 1 from a pixel inside the edge on.  That
+ * "core" of the primitive is one color too.  lp_solid_find_core_input() knows
+ * the shader of Skia's circular corners, and the rasterizer fills or blends
+ * the 4x4 blocks that are all core, and runs the shader on the others.
  */
+
+#include <math.h>
 
 #include "util/u_math.h"
 #include "util/u_memory.h"
@@ -104,6 +112,139 @@ lp_solid_check_shader(nir_shader *nir)
 }
 
 
+/* Is s the other operand of a two-operand instruction op with a constant? */
+static bool
+match_const_alu(nir_scalar s, nir_op op, float value, nir_scalar *other)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != op)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(s, i);
+      if (nir_scalar_is_const(c) && c.def->bit_size == 32 &&
+          nir_scalar_as_float(c) == value) {
+         *other = nir_scalar_chase_alu_src(s, 1 - i);
+         return true;
+      }
+   }
+   return false;
+}
+
+
+/* The input that s is channel comp of, or NULL. */
+static const nir_variable *
+match_input(nir_scalar s, unsigned comp)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   if (s.comp != comp || instr->type != nir_instr_type_intrinsic)
+      return NULL;
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   if (intrin->intrinsic != nir_intrinsic_load_deref)
+      return NULL;
+   const nir_variable *var = nir_intrinsic_get_var(intrin, 0);
+   return var && var->data.mode == nir_var_shader_in &&
+          var->data.location_frac == 0 ? var : NULL;
+}
+
+
+/* The input that s is the square of channel comp of, or NULL. */
+static const nir_variable *
+match_square(nir_scalar s, unsigned comp)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+      return NULL;
+   const nir_variable *var = match_input(nir_scalar_chase_alu_src(s, 0), comp);
+   return var && var == match_input(nir_scalar_chase_alu_src(s, 1), comp) ?
+      var : NULL;
+}
+
+
+/* The input e when s is clamp(e.z * (1 - length(e.xy)), 0, 1), or NULL. */
+static const nir_variable *
+match_circle_coverage(nir_scalar s)
+{
+   nir_scalar product, len;
+
+   if (!match_const_alu(s, nir_op_fmin, 1.0f, &s) ||
+       !match_const_alu(s, nir_op_fmax, 0.0f, &product) ||
+       !nir_scalar_is_alu(product) ||
+       nir_scalar_alu_op(product) != nir_op_fmul)
+      return NULL;
+
+   for (unsigned i = 0; i < 2; i++) {
+      const nir_variable *edge =
+         match_input(nir_scalar_chase_alu_src(product, i), 2);
+      if (!edge ||
+          !match_const_alu(nir_scalar_chase_alu_src(product, 1 - i),
+                           nir_op_fadd, 1.0f, &len) ||
+          !nir_scalar_is_alu(len) || nir_scalar_alu_op(len) != nir_op_fneg)
+         continue;
+      len = nir_scalar_chase_alu_src(len, 0);
+      if (!nir_scalar_is_alu(len) || nir_scalar_alu_op(len) != nir_op_fsqrt)
+         continue;
+      nir_scalar sum = nir_scalar_chase_alu_src(len, 0);
+      if (!nir_scalar_is_alu(sum) || nir_scalar_alu_op(sum) != nir_op_fadd)
+         continue;
+      for (unsigned j = 0; j < 2; j++) {
+         if (match_square(nir_scalar_chase_alu_src(sum, j), 0) == edge &&
+             match_square(nir_scalar_chase_alu_src(sum, 1 - j), 1) == edge)
+            return edge;
+      }
+   }
+   return NULL;
+}
+
+
+/*
+ * For a shader that lp_solid_check_shader() accepts: when its color is
+ * color * clamp(edge.z * (1 - length(edge.xy)), 0, 1) of two inputs, which
+ * input is edge?  Otherwise -1.
+ */
+int
+lp_solid_find_core_input(nir_shader *nir)
+{
+   nir_intrinsic_instr *store = NULL;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            if (store)
+               return -1;
+            store = intrin;
+         }
+      }
+   }
+   if (!store || store->src[1].ssa->num_components != 4 ||
+       store->src[1].ssa->bit_size != 32 ||
+       nir_intrinsic_write_mask(store) != 0xf)
+      return -1;
+
+   const nir_variable *edge = NULL;
+   for (unsigned c = 0; c < 4; c++) {
+      nir_scalar s = nir_scalar_resolved(store->src[1].ssa, c);
+      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+         return -1;
+      const nir_variable *e = NULL;
+      for (unsigned i = 0; i < 2 && !e; i++) {
+         const nir_variable *color =
+            match_input(nir_scalar_chase_alu_src(s, i), c);
+         e = match_circle_coverage(nir_scalar_chase_alu_src(s, 1 - i));
+         if (!color || color == e)
+            e = NULL;
+      }
+      if (!e || (edge && e != edge))
+         return -1;
+      edge = e;
+   }
+   return edge->data.driver_location < INT8_MAX ?
+      (int)edge->data.driver_location : -1;
+}
+
+
 /*
  * Can solid_blend() do this variant's output merging?
  */
@@ -145,6 +286,7 @@ lp_setup_solid(const struct lp_setup_context *setup,
    const struct lp_scene *scene = setup->scene;
 
    inputs->solid = LP_SOLID_NO;
+   inputs->core = LP_SOLID_NO;
 
    /* On less than a few blocks there is nothing to win. */
    if (!variant->solid ||
@@ -161,6 +303,9 @@ lp_setup_solid(const struct lp_setup_context *setup,
    if (dadx[0][3] != 0.0f || dady[0][3] != 0.0f)
       return;
 
+   const int core_input = setup->fs.current.variant->shader->core_input;
+   bool core = false;
+
    for (unsigned i = 0; i < key->num_inputs; i++) {
       switch (key->inputs[i].interp) {
       case LP_INTERP_CONSTANT:
@@ -172,9 +317,43 @@ lp_setup_solid(const struct lp_setup_context *setup,
          return;
       }
       u_foreach_bit(c, key->inputs[i].usage_mask) {
-         if (!(dadx[i + 1][c] == 0.0f && dady[i + 1][c] == 0.0f))
+         if (!(dadx[i + 1][c] == 0.0f && dady[i + 1][c] == 0.0f)) {
+            if ((int)i != core_input || c == 2)
+               return;
+            core = true;
+         }
+      }
+   }
+
+   /* The core's color is the shader's at the center of the circle. */
+   alignas(16) float core_a0[PIPE_MAX_SHADER_INPUTS + 1][4];
+   alignas(16) static const float zeros[PIPE_MAX_SHADER_INPUTS + 1][4];
+   float core_limit = 0.0f;
+   if (core) {
+      /* Coverage is 1 where length <= 1 - 1 / radius.  The margin is for
+       * the rounding of the shader's arithmetic, which is far smaller, and
+       * w is 1 as is_core() does not divide by it.
+       */
+      const float radius = a0[core_input + 1][2];
+      if (!(radius > 2.0f && radius < 4096.0f) || a0[0][3] != 1.0f)
+         return;
+      /* The interpolation's rounding grows with the gradient.  Skia's edge
+       * distance changes by 1 / radius a pixel.
+       */
+      for (unsigned c = 0; c < 2; c++) {
+         if (!(radius * (fabsf(dadx[core_input + 1][c]) +
+                         fabsf(dady[core_input + 1][c])) < 8.0f))
             return;
       }
+      core_limit = 1.0f - (1.0f + 1.0f / 64) / radius;
+      core_limit *= core_limit;
+
+      memcpy(core_a0, a0, (key->num_inputs + 1) * sizeof core_a0[0]);
+      core_a0[core_input + 1][0] = 0.0f;
+      core_a0[core_input + 1][1] = 0.0f;
+      a0 = (const float (*)[4])core_a0;
+      dadx = zeros;
+      dady = zeros;
    }
 
    /* Blending over zeros leaves the shader's color, as converted to 8 bits
@@ -210,8 +389,24 @@ lp_setup_solid(const struct lp_setup_context *setup,
    }
 
    memcpy(inputs->solid_color, &block[0][0], 4);
-   inputs->solid = variant->opaque || inputs->solid_color[3] == 0xff ?
+   const enum lp_solid solid =
+      variant->opaque || inputs->solid_color[3] == 0xff ?
       LP_SOLID_FILL : LP_SOLID_BLEND;
+   if (core) {
+      inputs->core = solid;
+      inputs->core_attr = core_input + 1;
+      inputs->core_limit = core_limit;
+   } else {
+      inputs->solid = solid;
+   }
+}
+
+
+static inline bool
+is_fill(const struct lp_rast_shader_inputs *inputs)
+{
+   /* At most one of them is set. */
+   return inputs->solid == LP_SOLID_FILL || inputs->core == LP_SOLID_FILL;
 }
 
 
@@ -309,7 +504,7 @@ lp_rast_solid_rect(struct lp_rasterizer_task *task,
    unsigned stride;
    uint8_t *dst = solid_dst(task, inputs, x, y, &stride);
 
-   if (inputs->solid == LP_SOLID_FILL)
+   if (is_fill(inputs))
       solid_fill(dst, stride, x1 - x, y1 - y, inputs->solid_color);
    else
       solid_blend(dst, stride, x1 - x, y1 - y, inputs->solid_color);
@@ -328,11 +523,93 @@ lp_rast_solid_mask(struct lp_rasterizer_task *task,
    uint8_t *dst = solid_dst(task, inputs, x, y, &stride);
    const uint8_t *src = inputs->solid_color;
    const unsigned inv_alpha =
-      inputs->solid == LP_SOLID_FILL ? 0 : 0xff - src[3];
+      is_fill(inputs) ? 0 : 0xff - src[3];
 
    u_foreach_bit(i, mask & 0xffff) {
       uint8_t *pixel = dst + (i / 4) * stride + (i % 4) * 4;
       for (unsigned c = 0; c < 4; c++)
          pixel[c] = blend_channel(src[c], pixel[c], inv_alpha);
+   }
+}
+
+
+/*
+ * Is every pixel of a rectangle in the core of a primitive that has one?
+ */
+bool
+lp_rast_is_core(const struct lp_rast_shader_inputs *inputs,
+                unsigned x, unsigned y,
+                unsigned width, unsigned height)
+{
+   const float *a0 = GET_A0(inputs)[inputs->core_attr];
+   const float *dadx = GET_DADX(inputs)[inputs->core_attr];
+   const float *dady = GET_DADY(inputs)[inputs->core_attr];
+   const float w = width * 0.5f, h = height * 0.5f;
+   float sum = 0.0f;
+
+   /* The furthest from 0 that each channel gets on the rectangle, with its
+    * border, so it does not matter where in a pixel the shader samples.
+    */
+   for (unsigned c = 0; c < 2; c++) {
+      const float middle = a0[c] + dadx[c] * (x + w) + dady[c] * (y + h);
+      const float most =
+         fabsf(middle) + fabsf(dadx[c]) * w + fabsf(dady[c]) * h;
+      sum += most * most;
+   }
+   return sum <= inputs->core_limit;
+}
+
+
+/*
+ * Draw a primitive that has a core on a rectangle of the task's tile, in
+ * window coordinates.
+ */
+void
+lp_rast_core_rect(struct lp_rasterizer_task *task,
+                  const struct lp_rast_shader_inputs *inputs,
+                  unsigned x, unsigned y,
+                  unsigned width, unsigned height)
+{
+   if (lp_rast_is_core(inputs, x, y, width, height)) {
+      lp_rast_solid_rect(task, inputs, x, y, width, height);
+      return;
+   }
+
+   const unsigned x1 = x + width, y1 = y + height;
+
+   for (unsigned by = y & ~3; by < y1; by += 4) {
+      const unsigned top = MAX2(by, y), bottom = MIN2(by + 4, y1);
+      const unsigned rows =
+         (0xffffu << (4 * (top - by))) & (0xffffu >> (4 * (by + 4 - bottom)));
+      unsigned start = 0, end = 0;   /* core blocks not drawn yet */
+
+      for (unsigned bx = x & ~3; bx < x1; bx += 4) {
+         const unsigned left = MAX2(bx, x), right = MIN2(bx + 4, x1);
+
+         if (lp_rast_is_core(inputs, bx, by, 4, 4)) {
+            if (start == end)
+               start = left;
+            end = right;
+            continue;
+         }
+
+         if (start != end) {
+            lp_rast_solid_rect(task, inputs, start, top,
+                               end - start, bottom - top);
+            start = end = 0;
+         }
+
+         const unsigned columns =
+            (0xfu << (left - bx)) & (0xfu >> (bx + 4 - right));
+         const unsigned mask = rows & (columns * 0x1111);
+         if (mask == 0xffff)
+            lp_rast_shade_quads_all(task, inputs, bx, by);
+         else
+            lp_rast_shade_quads_mask(task, inputs, bx, by, mask);
+      }
+
+      if (start != end)
+         lp_rast_solid_rect(task, inputs, start, top,
+                            end - start, bottom - top);
    }
 }
