@@ -63,6 +63,8 @@ files_llvmpipe = files(
   'lp_setup_rect.c',
   'lp_setup_tri.c',
   'lp_setup_vbuf.c',
+  'lp_solid.c',
+  'lp_solid.h',
   'lp_state_blend.c',
   'lp_state_clip.c',
   'lp_state_derived.c',

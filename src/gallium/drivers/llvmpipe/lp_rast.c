@@ -324,6 +324,12 @@ lp_rast_shade_tile(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (inputs->solid) {
+      lp_rast_solid_rect(task, inputs, tile_x, tile_y,
+                         task->width, task->height);
+      return;
+   }
+
    const struct lp_fragment_shader_variant *variant = state->variant;
 
    unsigned view_index = inputs->view_index;
@@ -437,6 +443,12 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
 
    assert((x % 4) == 0);
    assert((y % 4) == 0);
+
+   if (inputs->solid) {
+      if ((x % TILE_SIZE) < task->width && (y % TILE_SIZE) < task->height)
+         lp_rast_solid_mask(task, inputs, x, y, mask[0]);
+      return;
+   }
 
    /* color buffer */
    uint8_t *color[PIPE_MAX_COLOR_BUFS];

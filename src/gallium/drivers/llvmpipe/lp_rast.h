@@ -137,7 +137,13 @@ struct lp_rast_shader_inputs {
    unsigned layer:11;
    unsigned view_index:14;
    unsigned stride;             /* how much to advance data between a0, dadx, dady */
-   unsigned pad[2];
+   /* Every pixel is solid_color, in the color buffer's channel order. */
+   enum lp_solid {
+      LP_SOLID_NO = 0,
+      LP_SOLID_BLEND,              /* premultiplied source over */
+      LP_SOLID_FILL,               /* replaces what is there */
+   } solid;
+   uint8_t solid_color[4];
    /* followed by a0, dadx, dady and planes[] */
 };
 

@@ -101,6 +101,7 @@
 #include "lp_state.h"
 #include "lp_tex_sample.h"
 #include "lp_flush.h"
+#include "lp_solid.h"
 #include "lp_state_fs.h"
 #include "lp_rast.h"
 #include "nir/nir_to_tgsi_info.h"
@@ -3906,6 +3907,8 @@ generate_variant(struct llvmpipe_context *lp,
          !key->blend.logicop_enable &&
          !key->blend.rt[0].blend_enable
          ? true : false;
+
+   variant->solid = no_kill && shader->solid && lp_solid_check_variant(key);
 
    variant->potentially_opaque =
          no_kill &&
