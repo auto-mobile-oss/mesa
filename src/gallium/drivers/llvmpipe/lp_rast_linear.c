@@ -78,6 +78,12 @@ lp_rast_linear_tile(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (inputs->solid) {
+      lp_rast_solid_rect(task, inputs, task->x, task->y,
+                         task->width, task->height);
+      return;
+   }
+
    const struct lp_fragment_shader_variant *variant = state->variant;
    const struct lp_scene *scene = task->scene;
 
@@ -144,6 +150,11 @@ lp_rast_linear_rect(struct lp_rasterizer_task *task,
 
    const int width  = box.x1 - box.x0 + 1;
    const int height = box.y1 - box.y0 + 1;
+
+   if (inputs->solid) {
+      lp_rast_solid_rect(task, inputs, box.x0, box.y0, width, height);
+      return;
+   }
 
    /* Note that blit primitives can end up in the non-full-tile path,
     * the binner currently doesn't try to classify sub-tile

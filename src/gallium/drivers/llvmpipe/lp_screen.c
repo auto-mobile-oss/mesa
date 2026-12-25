@@ -102,6 +102,7 @@ static const struct debug_named_value lp_perf_flags[] = {
    { "no_depth",       PERF_NO_DEPTH, NULL },
    { "no_alphatest",   PERF_NO_ALPHATEST, NULL },
    { "no_rast_linear", PERF_NO_RAST_LINEAR, NULL },
+   { "no_solid", PERF_NO_SOLID, NULL },
    { "no_shade",       PERF_NO_SHADE, NULL },
    DEBUG_NAMED_VALUE_END
 };

@@ -148,6 +148,8 @@ struct lp_fragment_shader_variant
 
    unsigned opaque:1;
    unsigned blit:1;
+   /* lp_solid.c can draw primitives whose inputs have no gradient. */
+   unsigned solid:1;
    unsigned linear_input_mask:16;
 
    struct gallivm_state *gallivm;
@@ -199,6 +201,10 @@ struct lp_fragment_shader
     * reads on every draw.
     */
    bool is_handle_copy;
+
+   /* The color depends on nothing but inputs and uniforms (lp_solid.c). */
+   bool solid;
+
    struct lp_linear_handle linear_tex, linear_samp;
 
    struct util_shader_variant_list variants;

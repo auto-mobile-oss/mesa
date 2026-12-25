@@ -33,6 +33,7 @@
 #include "util/u_memory.h"
 #include "lp_perf.h"
 #include "lp_setup_context.h"
+#include "lp_solid.h"
 #include "lp_rast.h"
 #include "lp_state_fs.h"
 #include "lp_state_setup.h"
@@ -69,6 +70,7 @@ lp_setup_alloc_rectangle(struct lp_scene *scene, unsigned nr_inputs)
       return NULL;
 
    rect->inputs.stride = input_array_sz;
+   rect->inputs.solid = LP_SOLID_NO;
 
    return rect;
 }
@@ -344,8 +346,11 @@ try_rect_cw(struct lp_setup_context *setup,
    rect->inputs.layer = layer;
    rect->inputs.viewport_index = viewport_index;
    rect->inputs.view_index = setup->view_index;
+   lp_setup_solid(setup, &rect->inputs, &bbox);
 
-   return lp_setup_bin_rectangle(setup, rect, variant->opaque);
+   return lp_setup_bin_rectangle(setup, rect,
+                                 variant->opaque ||
+                                 rect->inputs.solid == LP_SOLID_FILL);
 }
 
 

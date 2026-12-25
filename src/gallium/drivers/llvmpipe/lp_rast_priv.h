@@ -33,6 +33,7 @@
 #include "gallivm/lp_bld_debug.h"
 #include "lp_memory.h"
 #include "lp_rast.h"
+#include "lp_solid.h"
 #include "lp_scene.h"
 #include "lp_state.h"
 #include "lp_texture.h"
@@ -228,6 +229,11 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
                         const struct lp_rast_shader_inputs *inputs,
                         unsigned x, unsigned y)
 {
+   if (inputs->solid) {
+      lp_rast_solid_rect(task, inputs, x, y, 4, 4);
+      return;
+   }
+
    const struct lp_scene *scene = task->scene;
    const struct lp_rast_state *state = task->state;
    struct lp_fragment_shader_variant *variant = state->variant;
