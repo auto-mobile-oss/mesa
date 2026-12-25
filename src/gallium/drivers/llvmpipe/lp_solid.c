@@ -420,6 +420,24 @@ blend_channel(uint8_t src, uint8_t dst, unsigned inv_alpha)
 }
 
 
+#if UTIL_SSE2_INTRINSICS
+/* blend_channel() on 4 pixels, src and inv_alpha the same in all. */
+static ALWAYS_INLINE __m128i
+blend4(__m128i src, __m128i dst, __m128i inv_alpha)
+{
+   const __m128i half = _mm_set1_epi16(0x80);
+   const __m128i zero = _mm_setzero_si128();
+   __m128i lo = _mm_unpacklo_epi8(dst, zero);
+   __m128i hi = _mm_unpackhi_epi8(dst, zero);
+   lo = _mm_add_epi16(_mm_mullo_epi16(lo, inv_alpha), half);
+   hi = _mm_add_epi16(_mm_mullo_epi16(hi, inv_alpha), half);
+   lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
+   hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
+   return _mm_adds_epu8(_mm_packus_epi16(lo, hi), src);
+}
+#endif
+
+
 static void
 solid_blend(uint8_t *restrict dst, unsigned stride,
             unsigned width, unsigned height, const uint8_t src[4])
@@ -431,8 +449,6 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
    memcpy(&src32, src, 4);
    const __m128i s = _mm_set1_epi32(src32);
    const __m128i ia = _mm_set1_epi16(inv_alpha);
-   const __m128i half = _mm_set1_epi16(0x80);
-   const __m128i zero = _mm_setzero_si128();
 #endif
 
    for (unsigned y = 0; y < height; y++, dst += stride) {
@@ -440,14 +456,7 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
 #if UTIL_SSE2_INTRINSICS
       for (; x + 4 <= width; x += 4) {
          const __m128i d = _mm_loadu_si128((const __m128i *)(dst + x * 4));
-         __m128i lo = _mm_unpacklo_epi8(d, zero);
-         __m128i hi = _mm_unpackhi_epi8(d, zero);
-         lo = _mm_add_epi16(_mm_mullo_epi16(lo, ia), half);
-         hi = _mm_add_epi16(_mm_mullo_epi16(hi, ia), half);
-         lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
-         hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
-         _mm_storeu_si128((__m128i *)(dst + x * 4),
-                          _mm_adds_epu8(_mm_packus_epi16(lo, hi), s));
+         _mm_storeu_si128((__m128i *)(dst + x * 4), blend4(s, d, ia));
       }
 #endif
       for (; x < width; x++) {
@@ -525,11 +534,33 @@ lp_rast_solid_mask(struct lp_rasterizer_task *task,
    const unsigned inv_alpha =
       is_fill(inputs) ? 0 : 0xff - src[3];
 
+#if UTIL_SSE2_INTRINSICS
+   int32_t src32;
+   memcpy(&src32, src, 4);
+   const __m128i s = _mm_set1_epi32(src32);
+   const __m128i ia = _mm_set1_epi16(inv_alpha);
+   const __m128i bits = _mm_setr_epi32(1, 2, 4, 8);
+
+   /* The pixels that are not in the mask are stored as they were: no other
+    * thread draws on this tile.
+    */
+   for (mask &= 0xffff; mask; mask >>= 4, dst += stride) {
+      if (!(mask & 0xf))
+         continue;
+      const __m128i in =
+         _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(mask), bits), bits);
+      const __m128i d = _mm_loadu_si128((const __m128i *)dst);
+      _mm_storeu_si128((__m128i *)dst,
+                       _mm_or_si128(_mm_and_si128(in, blend4(s, d, ia)),
+                                    _mm_andnot_si128(in, d)));
+   }
+#else
    u_foreach_bit(i, mask & 0xffff) {
       uint8_t *pixel = dst + (i / 4) * stride + (i % 4) * 4;
       for (unsigned c = 0; c < 4; c++)
          pixel[c] = blend_channel(src[c], pixel[c], inv_alpha);
    }
+#endif
 }
 
 
@@ -560,6 +591,25 @@ lp_rast_is_core(const struct lp_rast_shader_inputs *inputs,
 }
 
 
+/* Shade the part of a 4x4 block between left and right.  rows: a mask of the
+ * pixels in the rows to draw.
+ */
+static void
+shade_block(struct lp_rasterizer_task *task,
+            const struct lp_rast_shader_inputs *inputs,
+            unsigned bx, unsigned by, unsigned left, unsigned right,
+            unsigned rows)
+{
+   const unsigned columns = (0xfu << (left - bx)) & (0xfu >> (bx + 4 - right));
+   const unsigned mask = rows & (columns * 0x1111);
+
+   if (mask == 0xffff)
+      lp_rast_shade_quads_all(task, inputs, bx, by);
+   else
+      lp_rast_shade_quads_mask(task, inputs, bx, by, mask);
+}
+
+
 /*
  * Draw a primitive that has a core on a rectangle of the task's tile, in
  * window coordinates.
@@ -581,35 +631,24 @@ lp_rast_core_rect(struct lp_rasterizer_task *task,
       const unsigned top = MAX2(by, y), bottom = MIN2(by + 4, y1);
       const unsigned rows =
          (0xffffu << (4 * (top - by))) & (0xffffu >> (4 * (by + 4 - bottom)));
-      unsigned start = 0, end = 0;   /* core blocks not drawn yet */
+      unsigned start = x & ~3, end = align(x1, 4);
 
-      for (unsigned bx = x & ~3; bx < x1; bx += 4) {
-         const unsigned left = MAX2(bx, x), right = MIN2(bx + 4, x1);
+      /* The blocks of the core are next to each other, as what is_core()
+       * compares with the limit is convex.  So look for both ends.
+       */
+      for (; start < end && !lp_rast_is_core(inputs, start, by, 4, 4);
+           start += 4)
+         shade_block(task, inputs, start, by, MAX2(start, x),
+                     MIN2(start + 4, x1), rows);
 
-         if (lp_rast_is_core(inputs, bx, by, 4, 4)) {
-            if (start == end)
-               start = left;
-            end = right;
-            continue;
-         }
+      if (start == end)
+         continue;
 
-         if (start != end) {
-            lp_rast_solid_rect(task, inputs, start, top,
-                               end - start, bottom - top);
-            start = end = 0;
-         }
+      for (; !lp_rast_is_core(inputs, end - 4, by, 4, 4); end -= 4)
+         shade_block(task, inputs, end - 4, by, MAX2(end - 4, x),
+                     MIN2(end, x1), rows);
 
-         const unsigned columns =
-            (0xfu << (left - bx)) & (0xfu >> (bx + 4 - right));
-         const unsigned mask = rows & (columns * 0x1111);
-         if (mask == 0xffff)
-            lp_rast_shade_quads_all(task, inputs, bx, by);
-         else
-            lp_rast_shade_quads_mask(task, inputs, bx, by, mask);
-      }
-
-      if (start != end)
-         lp_rast_solid_rect(task, inputs, start, top,
-                            end - start, bottom - top);
+      const unsigned left = MAX2(start, x), right = MIN2(end, x1);
+      lp_rast_solid_rect(task, inputs, left, top, right - left, bottom - top);
    }
 }
