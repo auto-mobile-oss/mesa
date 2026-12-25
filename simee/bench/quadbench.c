@@ -9,7 +9,8 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]
+//             [--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push]
+//             [--query | --query-inside] [--no-check] [--scaled]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
@@ -20,6 +21,7 @@
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
 // return any non-zero count; llvmpipe always counts. Exit 3 when they differ.
+// --query-inside draws one render pass and begins and ends the query inside it.
 // --instances draws each quad N times (default 1), for a vertex shader that places them by instance.
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
@@ -129,12 +131,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, check = 1;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
         if (!strcmp(argv[i], "--scaled")) scaled = 1;
@@ -142,6 +144,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--fade")) fade = 1;
         else if (!strcmp(argv[i], "--push")) push = 1;
         else if (!strcmp(argv[i], "--query")) query = 1;
+        else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
         else flag = 0;
         if (flag) {
@@ -415,13 +418,14 @@ int main(int argc, char** argv) {
     CHECK(vkBeginCommandBuffer(cb, &bi));
     if (query) {
         vkCmdResetQueryPool(cb, qpool, 0, 1);
-        vkCmdBeginQuery(cb, qpool, 0, 0);
+        if (!inside) vkCmdBeginQuery(cb, qpool, 0, 0);
     }
+    const int passes = query && !inside ? QUERY_PASSES : 1;
     VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
     VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
                                   .renderArea = sc, .clearValueCount = 1, .pClearValues = &clear};
     VkDeviceSize zero = 0;
-    for (int pass = 0; pass < (query ? QUERY_PASSES : 1); pass++) {
+    for (int pass = 0; pass < passes; pass++) {
         if (pass) {
             VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                                   .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -430,6 +434,7 @@ int main(int argc, char** argv) {
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
         }
         vkCmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (inside) vkCmdBeginQuery(cb, qpool, 0, 0);
         vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &zero);
         vkCmdBindIndexBuffer(cb, ibuf, 0, VK_INDEX_TYPE_UINT16);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -440,9 +445,10 @@ int main(int argc, char** argv) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
             vkCmdDrawIndexed(cb, 6, instances, 0, 0, 0);
         }
+        if (inside) vkCmdEndQuery(cb, qpool, 0);
         vkCmdEndRenderPass(cb);
     }
-    if (query) vkCmdEndQuery(cb, qpool, 0);
+    if (query && !inside) vkCmdEndQuery(cb, qpool, 0);
     CHECK(vkEndCommandBuffer(cb));
     si.pCommandBuffers = &cb;
 
@@ -459,7 +465,7 @@ int main(int argc, char** argv) {
     char counts[96] = "";
     int wrong_count = 0;
     if (query) {
-        uint64_t samples = 0, want = (uint64_t)width * height * (layers + !scaled) * QUERY_PASSES;
+        uint64_t samples = 0, want = (uint64_t)width * height * (layers + !scaled) * passes;
         CHECK(vkGetQueryPoolResults(dev, qpool, 0, 1, sizeof samples, &samples, sizeof samples,
                                     VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         wrong_count = samples != want;

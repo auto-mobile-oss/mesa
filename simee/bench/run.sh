@@ -16,7 +16,7 @@
 # two solid colors from push constants, at offset 16 ("push16", "push16-bgra") and as a vec3 ("push3",
 # "push3-bgra"); not base, whose linear path gets these wrong on x86_64. New also draws the texture
 # and push16 shaders under an occlusion query that spans three render passes ("texture-query",
-# "push16-query"; OUT_DIR/queries.jsonl). Writes OUT_DIR/results.jsonl
+# "push16-query"), and one inside a single pass ("-query-inside"; OUT_DIR/queries.jsonl). Writes OUT_DIR/results.jsonl
 # (one line per timed run, with "build", "shader" and "round") and OUT_DIR/summary.md: the median over
 # rounds of each run's median frame time, NEW against BASE and NEW-NOLINEAR, and the frames
 # (OUT_DIR/SHADER-BUILD.rgba) byte by byte against a reference drawn by llvmpipe's general path: base,
@@ -41,6 +41,7 @@ for s in solid image; do
   glslangValidator -V -o "$out/$s-vert.spv" "$here/$s.vert" >/dev/null
   glslangValidator -V -o "$out/$s.spv" "$here/$s.frag" >/dev/null
 done
+glslangValidator -V -o "$out/clamp-vert.spv" "$here/clamp.vert" >/dev/null
 # The environment that runs build $1 (base, new or new-nolinear), into the array envs.
 set_envs() {
   local dir=$new
@@ -53,7 +54,7 @@ set_envs() {
 quadbench() {
   local b=$1 shader=$2 rc=0 vert=$out/vert.spv
   shift 2
-  [[ $shader != solid* && $shader != image* ]] || vert=$out/${shader%%-*}-vert.spv
+  [[ $shader != solid* && $shader != image* && $shader != clamp* ]] || vert=$out/${shader%%-*}-vert.spv
   set_envs "$b"
   line=$(env "${envs[@]}" "$out/quadbench" "$vert" "$@") || rc=$?
   [[ $line == \{* ]] || { echo "quadbench failed ($rc) on $b, $shader" >&2; exit 1; }
@@ -96,6 +97,8 @@ for b in new new-nolinear; do
       --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
     echo "$b, $shader, untimed: $line"
   done
+  quadbench "$b" clamp "$out/image.spv" --width 1000 --height 1000 --scaled --frames 1 --warmup 0 --dump "$out/clamp-$b.rgba"
+  echo "$b, clamp, untimed: $line"
   for shader in push16 push16-bgra push3 push3-bgra; do
     args=("$out/${shader%-bgra}.spv" --frames 1 --warmup 0 --push --no-check --dump "$out/$shader-$b.rgba")
     [[ $shader != *-bgra ]] || args+=(--bgra)
@@ -109,6 +112,8 @@ for shader in texture push16; do
   [[ $shader != push16 ]] || args+=(--push --no-check)
   quadbench new "$shader-query" "${args[@]}"
   echo "${line%\}}, \"shader\": \"$shader\"}" | tee -a "$out/queries.jsonl"
+  quadbench new "$shader-query-inside" "${args[@]}" --query-inside
+  echo "${line%\}}, \"shader\": \"$shader, inside one pass\"}" | tee -a "$out/queries.jsonl"
 done
 diff_rc=0
 python3 -I - "$out/results.jsonl" "$out/summary.md" "$out" <<'EOF' || diff_rc=$?
@@ -149,6 +154,7 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("solid shapes", "solid", 0, ("new",), "new-nolinear"),
           ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
           ("images", "image", 2, ("new",), "new-nolinear"),
+          ("clamped 2:1 image", "clamp", 2, ("new",), "new-nolinear"),
           ("images, BGRA8 target", "image-bgra", 2, ("new",), "new-nolinear")]
 for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "push3")):
     frames += [(name, shader, 0, ("new",), "new-nolinear"),
@@ -176,7 +182,7 @@ for name, shader in (("1:1", "texture"), ("scaled", "scaled"), ("solid shapes", 
     slow |= not ok
     lines.append(f"{'' if ok else 'FAIL: '}The {name} frame {'takes' if ok else 'does not take'} the fast path: "
                  f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
-lines += ["", "Occlusion query over three render passes, new build:", ""]
+lines += ["", "Occlusion query over three render passes, or inside one, new build:", ""]
 for q in map(json.loads, open(f"{sys.argv[3]}/queries.jsonl")):
     ok = q["samples"] == q["samples_want"]
     lines.append(f"- {'' if ok else 'FAIL: '}{q['shader']}: {q['samples']} samples, expected {q['samples_want']}")
