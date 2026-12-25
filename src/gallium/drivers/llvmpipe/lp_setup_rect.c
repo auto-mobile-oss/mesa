@@ -776,15 +776,12 @@ setup_rect_cw(struct lp_setup_context *setup,
    if (winding0 == WINDING_CW &&
        winding1 == WINDING_CW) {
       return do_rect_ccw(setup, v0, v2, v1, v3, v5, v4, !setup->ccw_is_frontface);
-   } else if (winding0 == WINDING_CW) {
-      setup->triangle(setup, v0, v1, v2);
-      return true;
-   } else if (winding1 == WINDING_CW) {
-      setup->triangle(setup, v3, v4, v5);
-      return true;
-   } else {
-      return true;
    }
+
+   /* Leave culling to setup->triangle(): it looks at the snapped vertices, and
+    * a sliver can have another winding there.
+    */
+   return false;
 }
 
 
@@ -803,16 +800,9 @@ setup_rect_ccw(struct lp_setup_context *setup,
    if (winding0 == WINDING_CCW &&
        winding1 == WINDING_CCW) {
       return do_rect_ccw(setup, v0, v1, v2, v3, v4, v5, setup->ccw_is_frontface);
-   } else if (winding0 == WINDING_CCW) {
-      setup->triangle(setup, v0, v1, v2);
-      return true;
-   } else if (winding1 == WINDING_CCW) {
-      return false;
-      setup->triangle(setup, v3, v4, v5);
-      return true;
-   } else {
-      return true;
    }
+
+   return false;   /* as in setup_rect_cw() */
 }
 
 
@@ -858,7 +848,7 @@ setup_rect_both(struct lp_setup_context *setup,
    } else if (winding0 == WINDING_CW) {
       return do_rect_ccw(setup, v0, v2, v1, v3, v5, v4, !setup->ccw_is_frontface);
    } else {
-      return true;
+      return false;   /* as in setup_rect_cw() */
    }
 }
 

@@ -65,6 +65,7 @@
 #define PERF_NO_ALPHATEST   0x80  	/* disable alpha testing */
 #define PERF_NO_RAST_LINEAR 0x100  	/* disable linear rast */
 #define PERF_NO_SOLID       0x400  	/* run the shader on solid primitives */
+#define PERF_NO_RECT        0x800  	/* draw each triangle by itself */
 #define PERF_NO_SHADE       0x200  	/* disable fragment shaders */
 
 

@@ -657,6 +657,111 @@ fetch_exact(struct lp_linear_elem *elem)
 }
 
 
+/* Bytes to pixels with that value in all four channels. */
+static ALWAYS_INLINE void
+expand_mask(uint32_t *restrict dst, const uint8_t *restrict src, int width)
+{
+   for (int i = 0; i < width; i += 16) {
+      const __m128i m = _mm_load_si128((const __m128i *)&src[i]);
+      const __m128i lo = _mm_unpacklo_epi8(m, m);
+      const __m128i hi = _mm_unpackhi_epi8(m, m);
+      __m128i *d = (__m128i *)&dst[i];
+      _mm_store_si128(&d[0], _mm_unpacklo_epi16(lo, lo));
+      _mm_store_si128(&d[1], _mm_unpackhi_epi16(lo, lo));
+      _mm_store_si128(&d[2], _mm_unpacklo_epi16(hi, hi));
+      _mm_store_si128(&d[3], _mm_unpackhi_epi16(hi, hi));
+   }
+}
+
+
+/* A row of a mask, NEAREST. */
+static const uint32_t *
+fetch_mask(struct lp_linear_elem *elem)
+{
+   struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
+   const uint8_t *src = (const uint8_t *)samp->texture->base +
+                        (size_t)(samp->t >> FIXED16_SHIFT) *
+                        samp->texture->row_stride[0];
+   alignas(16) uint8_t bytes[64] = {0};
+
+   if (samp->dsdx == FIXED16_ONE) {
+      memcpy(bytes, &src[samp->s >> FIXED16_SHIFT], samp->width);
+   } else {
+      int s = samp->s;
+      for (int i = 0; i < samp->width; i++, s += samp->dsdx)
+         bytes[i] = src[s >> FIXED16_SHIFT];
+   }
+   expand_mask(samp->row, bytes, samp->width);
+   samp->t += samp->dtdy;
+   return samp->row;
+}
+
+
+/* exact_stretch_row() for a mask: 64 bytes a row, in the same cache. */
+static inline const uint8_t *
+exact_stretch_mask(struct lp_linear_sampler *samp, int y, int keep)
+{
+   if (y == samp->stretched_row_y[0])
+      return (const uint8_t *)samp->stretched_row[0];
+   if (y == samp->stretched_row_y[1])
+      return (const uint8_t *)samp->stretched_row[1];
+
+   const uint8_t * restrict src = (const uint8_t *)samp->texture->base +
+                                  (size_t)y * samp->texture->row_stride[0];
+   const int32_t *column = samp->exact.column;
+   const uint16_t *weight = samp->exact.weight;
+   const int slot = samp->stretched_row_y[0] == keep ? 1 : 0;
+   uint8_t * restrict dst = (uint8_t *)samp->stretched_row[slot];
+
+   /* The columns are set for multiples of 4 pixels. */
+   for (int i = 0; i < samp->width; i += 4) {
+      alignas(16) uint16_t a[8] = {0}, b[8] = {0}, w[8] = {0};
+      for (unsigned j = 0; j < 4; j++) {
+         a[j] = src[column[i + j]];
+         b[j] = src[column[i + j] + 1];
+         w[j] = weight[(i + j) * 4];
+      }
+      const __m128i row = exact_lerp_epi16(_mm_load_si128((__m128i *)w),
+                                           _mm_load_si128((__m128i *)a),
+                                           _mm_load_si128((__m128i *)b));
+      const int32_t four = _mm_cvtsi128_si32(_mm_packus_epi16(row, row));
+      memcpy(&dst[i], &four, sizeof four);
+   }
+
+   samp->stretched_row_y[slot] = y;
+   return dst;
+}
+
+
+/* fetch_exact() for a mask. */
+static const uint32_t *
+fetch_exact_mask(struct lp_linear_elem *elem)
+{
+   struct lp_linear_sampler *samp = (struct lp_linear_sampler *)elem;
+   const int last = samp->texture->height - 1;
+   const int t = exact_coord(&samp->exact.t, samp->exact.x, samp->exact.y++);
+   const int y0 = CLAMP(t >> 8, 0, last);
+   const int y1 = CLAMP((t >> 8) + 1, 0, last);
+   const uint8_t *src = exact_stretch_mask(samp, y0, y1);
+   alignas(16) uint8_t bytes[64];
+
+   if ((t & 0xff) != 0 && y0 != y1) {
+      const uint8_t *src1 = exact_stretch_mask(samp, y1, y0);
+      const __m128i w = _mm_set1_epi16(t & 0xff);
+
+      for (int i = 0; i < samp->width; i += 16) {
+         const __m128i a = _mm_load_si128((const __m128i *)&src[i]);
+         const __m128i b = _mm_load_si128((const __m128i *)&src1[i]);
+         _mm_store_si128((__m128i *)&bytes[i], exact_lerp_epi8(a, b, w, w));
+      }
+      src = bytes;
+   }
+
+   expand_mask(samp->row, src, samp->width);
+   return samp->row;
+}
+
+
 /* Set up fetch_exact(): the columns and their weights are the same on every
  * row.
  */
@@ -700,7 +805,8 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
    samp->exact.set_alpha = x8;
    samp->stretched_row_y[0] = -1;
    samp->stretched_row_y[1] = -1;
-   samp->base.fetch = fetch_exact;
+   samp->base.fetch = format == PIPE_FORMAT_R8_UNORM ? fetch_exact_mask :
+                                                       fetch_exact;
 }
 
 
@@ -795,6 +901,40 @@ sampler_is_nearest(const struct lp_linear_sampler *samp,
 }
 
 
+/* Are n texel coordinates in 16.16, from a in steps of d, all clear of the
+ * boundary between two texels?
+ */
+static bool
+nearest_is_clear(int a, int d, int n)
+{
+   /* More than the fixed point coordinates are off by after 64 steps. */
+   const int margin = FIXED16_ONE / 256;
+
+   if (d == 0 || d == FIXED16_ONE || d == -FIXED16_ONE)
+      n = 1;
+   for (int i = 0; i < n; i++, a += d) {
+      const int frac = fixed16_frac(a);
+      if (frac < margin || frac > FIXED16_ONE - margin)
+         return false;
+   }
+   return true;
+}
+
+
+/* Does NEAREST take the texels that the general path does, for certain? */
+static bool
+nearest_is_exact(const struct lp_linear_sampler *samp, int height)
+{
+   if (samp->axis_aligned)
+      return nearest_is_clear(samp->s, samp->dsdx, samp->width) &&
+             nearest_is_clear(samp->t, samp->dtdy, height);
+   if (samp->dsdx == 0 && samp->dtdy == 0)
+      return nearest_is_clear(samp->s, samp->dsdy, height) &&
+             nearest_is_clear(samp->t, samp->dtdx, samp->width);
+   return false;
+}
+
+
 /* Does clamping the texel coordinate dadx * x + dady * y + a0 to min..max
  * leave every pixel of the rectangle on the texel it is on?
  */
@@ -815,36 +955,66 @@ subset_is_noop(float dadx, float dady, float a0, int x0, int y0,
 /* The general path's arithmetic: to float, times the color, and back with
  * the rounding of lp_build_conv().
  */
-static const uint32_t *
-fetch_tint(struct lp_linear_elem *elem)
+static ALWAYS_INLINE __m128i
+tint4(__m128i texels, __m128 color)
 {
-   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
-   const uint32_t *texels = tint->texels->fetch(tint->texels);
-   const __m128 color = _mm_loadu_ps(tint->color);
    const __m128 from_unorm = _mm_set1_ps(1.0f / 255.0f);
    const __m128 to_unorm = _mm_set1_ps(255.0f);
    /* as in exact_coord4() */
    const __m128 round = _mm_set1_ps(12582912.0f);
    const __m128i round_bits = _mm_set1_epi32(0x4b400000);
    const __m128i zero = _mm_setzero_si128();
+   const __m128i lo = _mm_unpacklo_epi8(texels, zero);
+   const __m128i hi = _mm_unpackhi_epi8(texels, zero);
+   __m128i p[4] = {
+      _mm_unpacklo_epi16(lo, zero), _mm_unpackhi_epi16(lo, zero),
+      _mm_unpacklo_epi16(hi, zero), _mm_unpackhi_epi16(hi, zero),
+   };
+
+   for (unsigned j = 0; j < 4; j++) {
+      __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(p[j]), from_unorm);
+      f = _mm_mul_ps(_mm_mul_ps(f, color), to_unorm);
+      p[j] = _mm_sub_epi32(_mm_castps_si128(_mm_add_ps(f, round)),
+                           round_bits);
+   }
+   return _mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
+                           _mm_packs_epi32(p[2], p[3]));
+}
+
+
+static const uint32_t *
+fetch_tint(struct lp_linear_elem *elem)
+{
+   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
+   const uint32_t *texels = tint->texels->fetch(tint->texels);
+   const __m128 color = _mm_loadu_ps(tint->color);
 
    for (int i = 0; i < tint->width; i += 4) {
       const __m128i t = _mm_loadu_si128((const __m128i *)&texels[i]);
-      const __m128i lo = _mm_unpacklo_epi8(t, zero);
-      const __m128i hi = _mm_unpackhi_epi8(t, zero);
-      __m128i p[4] = {
-         _mm_unpacklo_epi16(lo, zero), _mm_unpackhi_epi16(lo, zero),
-         _mm_unpacklo_epi16(hi, zero), _mm_unpackhi_epi16(hi, zero),
-      };
-      for (unsigned j = 0; j < 4; j++) {
-         __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(p[j]), from_unorm);
-         f = _mm_mul_ps(_mm_mul_ps(f, color), to_unorm);
-         p[j] = _mm_sub_epi32(_mm_castps_si128(_mm_add_ps(f, round)),
-                              round_bits);
-      }
+      _mm_store_si128((__m128i *)&tint->row[i], tint4(t, color));
+   }
+   return tint->row;
+}
+
+
+/* Most of a mask is all or nothing. */
+static const uint32_t *
+fetch_tint_mask(struct lp_linear_elem *elem)
+{
+   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
+   const uint32_t *texels = tint->texels->fetch(tint->texels);
+   const __m128 color = _mm_loadu_ps(tint->color);
+   const __m128i white = _mm_set1_epi32(tint->white);
+   const __m128i zero = _mm_setzero_si128();
+   const __m128i ones = _mm_cmpeq_epi32(zero, zero);
+
+   for (int i = 0; i < tint->width; i += 4) {
+      const __m128i t = _mm_load_si128((const __m128i *)&texels[i]);
+      const __m128i is_ones = _mm_cmpeq_epi32(t, ones);
+      const __m128i flat = _mm_or_si128(is_ones, _mm_cmpeq_epi32(t, zero));
       _mm_store_si128((__m128i *)&tint->row[i],
-                      _mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
-                                       _mm_packs_epi32(p[2], p[3])));
+                      _mm_movemask_epi8(flat) == 0xffff ?
+                      _mm_and_si128(is_ones, white) : tint4(t, color));
    }
    return tint->row;
 }
@@ -854,7 +1024,7 @@ fetch_tint(struct lp_linear_elem *elem)
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,
                     struct lp_linear_elem *texels, int width,
-                    const float color[4], bool rgba_order)
+                    const float color[4], bool rgba_order, bool mask)
 {
    for (unsigned i = 0; i < 4; i++) {
       if (!(color[i] >= 0.0f && color[i] <= 1.0f))
@@ -863,7 +1033,9 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
    }
    tint->texels = texels;
    tint->width = width;
-   tint->base.fetch = fetch_tint;
+   tint->white = _mm_cvtsi128_si32(tint4(_mm_set1_epi32(~0),
+                                         _mm_loadu_ps(tint->color)));
+   tint->base.fetch = mask ? fetch_tint_mask : fetch_tint;
    return true;
 }
 
@@ -872,7 +1044,7 @@ lp_linear_init_tint(struct lp_linear_tint *tint,
  * little info is extracted from each one.  Consolidate it all down to
  * something succinct in the prepare phase?
  *
- * exact: texture handles, whose LINEAR filtering must match the general path.
+ * exact: texture handles, which must match the general path.
  * subset: with exact, NULL or what to clamp the texcoord to: min s, min t,
  * max s, max t.
  */
@@ -1023,6 +1195,8 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
       is_nearest = true;
    } else {
       is_nearest = sampler_is_nearest(samp, sampler_state, minify);
+      if (exact && !(is_nearest && nearest_is_exact(samp, height)))
+         return false;
    }
 
    if (!is_nearest) {
@@ -1190,6 +1364,11 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
                samp->base.fetch = fetch_memcpy_bgrx;
          }
          return true;
+      case PIPE_FORMAT_R8_UNORM:
+         if (need_wrap || !samp->axis_aligned)
+            FAIL("mask clamped or not axis aligned");
+         samp->base.fetch = fetch_mask;
+         return true;
       default:
          break;
       }
@@ -1295,10 +1474,11 @@ lp_linear_init_noop_sampler(struct lp_linear_sampler *samp)
 
 /*
  * Check the given sampler and texture info for linear path compatibility.
+ * mask: the shader reads just the red of an 8-bit texture.
  */
 bool
 lp_linear_check_sampler(const struct lp_sampler_static_state *sampler,
-                        const struct lp_tgsi_texture_info *tex)
+                        const struct lp_tgsi_texture_info *tex, bool mask)
 {
    if (tex->modifier != LP_BLD_TEX_MODIFIER_NONE)
       return false;
@@ -1322,7 +1502,11 @@ lp_linear_check_sampler(const struct lp_sampler_static_state *sampler,
 
    /* These are the only texture formats we support at the moment
     */
-   if (sampler->texture_state.format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+   if (mask) {
+      if (sampler->texture_state.format != PIPE_FORMAT_R8_UNORM)
+         return false;
+   } else if (
+       sampler->texture_state.format != PIPE_FORMAT_B8G8R8A8_UNORM &&
        sampler->texture_state.format != PIPE_FORMAT_B8G8R8X8_UNORM &&
        sampler->texture_state.format != PIPE_FORMAT_R8G8B8A8_UNORM &&
        sampler->texture_state.format != PIPE_FORMAT_R8G8B8X8_UNORM)
@@ -1343,7 +1527,7 @@ lp_linear_check_sampler(const struct lp_sampler_static_state *sampler,
 
 bool
 lp_linear_check_sampler(const struct lp_sampler_static_state *sampler,
-                        const struct lp_tgsi_texture_info *tex)
+                        const struct lp_tgsi_texture_info *tex, bool mask)
 {
    return false;
 }

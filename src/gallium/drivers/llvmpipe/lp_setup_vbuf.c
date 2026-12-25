@@ -36,6 +36,7 @@
  */
 
 
+#include "lp_debug.h"
 #include "lp_setup_context.h"
 #include "lp_context.h"
 #include "draw/draw_vbuf.h"
@@ -148,23 +149,6 @@ get_vert(const void *vertex_buffer, int index, int stride)
 }
 
 
-static inline void
-rect(struct lp_setup_context *setup,
-     const float (*v0)[4],
-     const float (*v1)[4],
-     const float (*v2)[4],
-     const float (*v3)[4],
-     const float (*v4)[4],
-     const float (*v5)[4])
-{
-   if (!setup->permit_linear_rasterizer ||
-       !setup->rect(setup, v0, v1, v2, v3, v4, v5)) {
-      setup->triangle(setup, v0, v1, v2);
-      setup->triangle(setup, v3, v4, v5);
-   }
-}
-
-
 static bool
 same_pos(const float (*a)[4], const float (*b)[4])
 {
@@ -193,7 +177,7 @@ same_inputs(const struct lp_setup_variant_key *key, bool flat,
 
 
 /*
- * Can two triangles with flat inputs be one rectangle?  They must agree on
+ * Can two triangles be one rectangle, as far as their inputs go?  They must agree on
  * those at all vertices, as it doesn't matter then which vertex they come from,
  * and on the others where they share a vertex, as the rectangle has one there.
  */
@@ -217,18 +201,102 @@ can_pair(const struct lp_setup_context *setup, const float (*const v[6])[4])
 }
 
 
-/* Two triangles of a list that has flat inputs. */
-static void
-flat_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
+/*
+ * Draw two triangles as one rectangle, or return false having drawn nothing.
+ * The triangles' first vertices are their provoking ones, or the last ones are:
+ * can_pair() makes it not matter.
+ */
+static bool
+try_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
 {
    /* Rectangles aren't counted in c_primitives. */
-   if (setup->permit_linear_rasterizer &&
-       !llvmpipe_context(setup->pipe)->active_statistics_queries &&
-       can_pair(setup, v)) {
-      rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
-   } else {
+   return setup->permit_linear_rasterizer &&
+          !(LP_PERF & PERF_NO_RECT) &&
+          !llvmpipe_context(setup->pipe)->active_statistics_queries &&
+          can_pair(setup, v) &&
+          setup->rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
+}
+
+
+static void
+rect(struct lp_setup_context *setup,
+     const float (*v0)[4],
+     const float (*v1)[4],
+     const float (*v2)[4],
+     const float (*v3)[4],
+     const float (*v4)[4],
+     const float (*v5)[4])
+{
+   const float (*const v[6])[4] = { v0, v1, v2, v3, v4, v5 };
+
+   if (!try_rect(setup, v)) {
+      setup->triangle(setup, v0, v1, v2);
+      setup->triangle(setup, v3, v4, v5);
+   }
+}
+
+
+/* Vertex i of a draw, which has indices or not. */
+static inline const_float4_ptr
+get_elt(const void *vertex_buffer, const uint16_t *indices, unsigned i,
+        int stride)
+{
+   return get_vert(vertex_buffer, indices ? indices[i] : i, stride);
+}
+
+
+/*
+ * A list that isn't all pairs of triangles.  The draw module splits long lists
+ * at any triangle, so the rectangles of one can start at its second.
+ */
+static void
+unpaired_triangles(struct lp_setup_context *setup, const void *vertex_buffer,
+                   const uint16_t *indices, int stride, unsigned nr)
+{
+   unsigned i = 0;
+
+   while (i + 3 <= nr) {
+      const float (*v[6])[4];
+      const unsigned n = MIN2(nr - i, 6);
+      for (unsigned j = 0; j < n; j++)
+         v[j] = get_elt(vertex_buffer, indices, i + j, stride);
+      if (n == 6 && try_rect(setup, v)) {
+         i += 6;
+      } else {
+         setup->triangle(setup, v[0], v[1], v[2]);
+         i += 3;
+      }
+   }
+}
+
+
+/* A strip whose triangles' first vertices are their provoking ones. */
+static void
+first_strip(struct lp_setup_context *setup, const void *vertex_buffer,
+            const uint16_t *indices, int stride, unsigned nr)
+{
+   unsigned i = 2;
+
+   while (i < nr) {
+      /* emit first triangle vertex as first triangle vertex */
+      const unsigned j = i + 1;
+      const float (*v[6])[4] = {
+         get_elt(vertex_buffer, indices, i-2, stride),
+         get_elt(vertex_buffer, indices, i+(i&1)-1, stride),
+         get_elt(vertex_buffer, indices, i-(i&1), stride),
+      };
+      if (j < nr) {
+         v[3] = get_elt(vertex_buffer, indices, j-2, stride);
+         v[4] = get_elt(vertex_buffer, indices, j+(j&1)-1, stride);
+         v[5] = get_elt(vertex_buffer, indices, j-(j&1), stride);
+         if (try_rect(setup, v)) {
+            i += 2;
+            continue;
+         }
+      }
+      /* emit one triangle, and retry rectangle in the next one */
       setup->triangle(setup, v[0], v[1], v[2]);
-      setup->triangle(setup, v[3], v[4], v[5]);
+      i++;
    }
 }
 
@@ -249,9 +317,6 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
 
    if (!lp_setup_update_state(setup, true))
       return;
-
-   const bool uses_constant_interp =
-      setup->setup.variant->key.uses_constant_interp;
 
    switch (setup->prim) {
    case MESA_PRIM_POINTS:
@@ -291,19 +356,7 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && uses_constant_interp) {
-         for (i = 5; i < nr; i += 6) {
-            const float (*const v[6])[4] = {
-               get_vert(vertex_buffer, indices[i-5], stride),
-               get_vert(vertex_buffer, indices[i-4], stride),
-               get_vert(vertex_buffer, indices[i-3], stride),
-               get_vert(vertex_buffer, indices[i-2], stride),
-               get_vert(vertex_buffer, indices[i-1], stride),
-               get_vert(vertex_buffer, indices[i-0], stride),
-            };
-            flat_rect(setup, v);
-         }
-      } else if (nr % 6 == 0) {
+      if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, indices[i-5], stride),
@@ -314,25 +367,13 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
                  get_vert(vertex_buffer, indices[i-0], stride));
          }
       } else {
-         for (i = 2; i < nr; i += 3) {
-            setup->triangle(setup,
-                            get_vert(vertex_buffer, indices[i-2], stride),
-                            get_vert(vertex_buffer, indices[i-1], stride),
-                            get_vert(vertex_buffer, indices[i-0], stride));
-         }
+         unpaired_triangles(setup, vertex_buffer, indices, stride, nr);
       }
       break;
 
    case MESA_PRIM_TRIANGLE_STRIP:
       if (flatshade_first) {
-         for (i = 2; i < nr; i += 1) {
-            /* emit first triangle vertex as first triangle vertex */
-            setup->triangle(setup,
-                            get_vert(vertex_buffer, indices[i-2], stride),
-                            get_vert(vertex_buffer, indices[i+(i&1)-1], stride),
-                            get_vert(vertex_buffer, indices[i-(i&1)], stride));
-
-         }
+         first_strip(setup, vertex_buffer, indices, stride, nr);
       } else {
          for (i = 2; i < nr; i += 1) {
             /* emit last triangle vertex as last triangle vertex */
@@ -511,19 +552,7 @@ lp_setup_draw_arrays(struct vbuf_render *vbr, uint start, uint nr)
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && uses_constant_interp) {
-         for (i = 5; i < nr; i += 6) {
-            const float (*const v[6])[4] = {
-               get_vert(vertex_buffer, i-5, stride),
-               get_vert(vertex_buffer, i-4, stride),
-               get_vert(vertex_buffer, i-3, stride),
-               get_vert(vertex_buffer, i-2, stride),
-               get_vert(vertex_buffer, i-1, stride),
-               get_vert(vertex_buffer, i-0, stride),
-            };
-            flat_rect(setup, v);
-         }
-      } else if (nr % 6 == 0) {
+      if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, i-5, stride),
@@ -539,56 +568,13 @@ lp_setup_draw_arrays(struct vbuf_render *vbr, uint start, uint nr)
           * emitted (setup) the rect or triangles.
           */
       } else {
-         for (i = 2; i < nr; i += 3) {
-            setup->triangle(setup,
-                            get_vert(vertex_buffer, i-2, stride),
-                            get_vert(vertex_buffer, i-1, stride),
-                            get_vert(vertex_buffer, i-0, stride));
-         }
+         unpaired_triangles(setup, vertex_buffer, NULL, stride, nr);
       }
       break;
 
    case MESA_PRIM_TRIANGLE_STRIP:
       if (flatshade_first) {
-         if (!uses_constant_interp) {
-            int j;
-            i = 2;
-            j = 3;
-            while (j < nr) {
-               /* emit first triangle vertex as first triangle vertex */
-               const float (*v0)[4] = get_vert(vertex_buffer, i-2, stride);
-               const float (*v1)[4] = get_vert(vertex_buffer, i+(i&1)-1, stride);
-               const float (*v2)[4] = get_vert(vertex_buffer, i-(i&1), stride);
-               const float (*v3)[4] = get_vert(vertex_buffer, j-2, stride);
-               const float (*v4)[4] = get_vert(vertex_buffer, j+(j&1)-1, stride);
-               const float (*v5)[4] = get_vert(vertex_buffer, j-(j&1), stride);
-               if (setup->permit_linear_rasterizer &&
-                   setup->rect(setup, v0, v1, v2, v3, v4, v5)) {
-                  i += 2;
-                  j += 2;
-               } else {
-                  /* emit one triangle, and retry rectangle in the next one */
-                  setup->triangle(setup, v0, v1, v2);
-                  i += 1;
-                  j += 1;
-               }
-            }
-            if (i < nr) {
-               /* emit last triangle */
-               setup->triangle(setup,
-                               get_vert(vertex_buffer, i-2, stride),
-                               get_vert(vertex_buffer, i+(i&1)-1, stride),
-                               get_vert(vertex_buffer, i-(i&1), stride));
-            }
-         } else {
-            for (i = 2; i < nr; i++) {
-               /* emit first triangle vertex as first triangle vertex */
-               setup->triangle(setup,
-                               get_vert(vertex_buffer, i-2, stride),
-                               get_vert(vertex_buffer, i+(i&1)-1, stride),
-                               get_vert(vertex_buffer, i-(i&1), stride));
-            }
-         }
+         first_strip(setup, vertex_buffer, NULL, stride, nr);
       } else {
          for (i = 2; i < nr; i++) {
             /* emit last triangle vertex as last triangle vertex */

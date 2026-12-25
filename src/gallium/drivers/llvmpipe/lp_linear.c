@@ -222,9 +222,20 @@ lp_fs_linear_run(const struct lp_rast_state *state,
 
    struct lp_linear_tint tint;
    if (handles && variant->shader->linear_tint >= 0) {
-      const float *c = a0[variant->shader->linear_tint + 1];
+      const int input = variant->shader->linear_tint;
+      float c[4];
+      memcpy(c, a0[input + 1], sizeof c);
+      if (variant->shader->inputs[input].interp != LP_INTERP_CONSTANT) {
+         for (unsigned i = 0; i < 4; i++) {
+            /* Not a constant color?  (NaN isn't either.) */
+            if (!(dadx[input + 1][i] == 0.0f && dady[input + 1][i] == 0.0f))
+               goto fail;
+            c[i] *= oow;
+         }
+      }
       if (c[0] != 1.0f || c[1] != 1.0f || c[2] != 1.0f || c[3] != 1.0f) {
-         if (!lp_linear_init_tint(&tint, jit.tex[0], width, c, rgba_order)) {
+         if (!lp_linear_init_tint(&tint, jit.tex[0], width, c, rgba_order,
+                                  variant->shader->linear_mask)) {
             if (LP_DEBUG & DEBUG_LINEAR2)
                debug_printf("  -- tint out of range\n");
             goto fail;
@@ -367,7 +378,7 @@ lp_linear_check_variant(struct lp_fragment_shader_variant *variant,
 
       struct lp_sampler_static_state *samp =
          lp_fs_variant_key_sampler_idx(key, unit);
-      if (!lp_linear_check_sampler(samp, tex_info)) {
+      if (!lp_linear_check_sampler(samp, tex_info, false)) {
          if (LP_DEBUG & DEBUG_LINEAR)
             debug_printf(" -- samp[%d]: check_sampler failed\n", i);
          goto fail;

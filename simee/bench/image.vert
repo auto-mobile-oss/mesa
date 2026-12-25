@@ -1,7 +1,8 @@
 #version 450
 // Instances of a quad at hashed places, sizes and scales, each drawing part of the texture as Skia's
 // TextureOp does, for image.frag: a flat tint, and a flat rectangle the texcoord is clamped to, which
-// half of them reach. One in eight is rotated, so it is drawn as triangles.
+// half of them reach. Of eight, one is rotated, so it is drawn as triangles, and one is a single
+// triangle, with vertex 3 moved onto vertex 0.
 layout(location = 0) in vec2 inPosition;
 layout(location = 1) in vec2 texCoord;
 layout(location = 0) out vec2 uv;
@@ -20,11 +21,12 @@ void main() {
     vec2 center = vec2(rnd(), rnd()) * 2.0 - 1.0;
     vec2 size = vec2(rnd(), rnd()) * 0.4 + 0.005;
     float angle = i % 8 == 1 ? rnd() * 3.0 : 0.0;
-    vec2 p = inPosition * size;
+    bool collapse = i % 8 == 3 && gl_VertexIndex == 3;
+    vec2 p = (collapse ? vec2(-1) : inPosition) * size;
     gl_Position = vec4(center + vec2(p.x * cos(angle) - p.y * sin(angle), p.x * sin(angle) + p.y * cos(angle)), 0, 1);
     vec2 uv0 = vec2(rnd(), rnd()) * 0.5;
     vec2 uv1 = uv0 + size * mix(0.3, 1.2, rnd());
-    uv = mix(uv0, uv1, texCoord);
+    uv = mix(uv0, uv1, collapse ? vec2(0) : texCoord);
     float inset = i % 2 == 0 ? 0.01 : -0.01;
     subset = vec4(uv0 + inset * size, uv1 - inset * size);
     float a = rnd();
