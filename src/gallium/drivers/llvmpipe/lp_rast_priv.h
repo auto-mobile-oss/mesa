@@ -131,8 +131,10 @@ struct lp_rasterizer
    unsigned num_threads;
    thrd_t threads[LP_MAX_THREADS];
 
-   /** For synchronizing the rasterization threads */
-   util_barrier barrier;
+   /** The other threads that still work on thread 0's scene, atomic */
+   int num_helpers;
+   /** Signalled by the last of them */
+   util_semaphore helpers_done;
 
    struct lp_fence *last_fence;
 };
