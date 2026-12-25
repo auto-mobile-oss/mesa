@@ -53,6 +53,15 @@ jobs:
           rc=0; "$GITHUB_WORKSPACE/simee/bench/run.sh" base new bench || rc=$?
           cat bench/summary.md >>"$GITHUB_STEP_SUMMARY" || true
           lscpu | grep 'Model name'; exit "$rc"
+      - name: Backtrace
+        if: failure()
+        run: |
+          sudo apt-get install -y --no-install-recommends gdb
+          cd "$RUNNER_TEMP"; ls -la lavapipe/symbols new/lib64/vulkan
+          cp lavapipe/symbols/libvulkan_lvp.so new/lib64/vulkan/libvulkan_lvp.so
+          export VK_DRIVER_FILES=$PWD/new/lib64/vulkan/lvp_icd.json
+          timeout 120 gdb -batch -ex run -ex 'bt 25' -ex 'info registers' -ex 'x/12i $pc-24' --args bench/quadbench \
+            bench/image-vert.spv bench/image.spv --width 1000 --height 1000 --scaled --instances 150 --frames 3 --warmup 0 || true
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
