@@ -209,13 +209,28 @@ lp_fs_linear_run(const struct lp_rast_state *state,
                   handles ? &state->linear.tex :
                   &state->jit_resources.textures[tex_unit],
                   x, y, width, height, a0, dadx, dady, rgba_order,
-                  handles)) {
+                  handles,
+                  handles && variant->shader->linear_subset >= 0 ?
+                  a0[variant->shader->linear_subset + 1] : NULL)) {
          if (LP_DEBUG & DEBUG_LINEAR2)
             debug_printf("  -- init_sampler(%d) failed\n", i);
          goto fail;
       }
 
       jit.tex[i] = &samp[i].base;
+   }
+
+   struct lp_linear_tint tint;
+   if (handles && variant->shader->linear_tint >= 0) {
+      const float *c = a0[variant->shader->linear_tint + 1];
+      if (c[0] != 1.0f || c[1] != 1.0f || c[2] != 1.0f || c[3] != 1.0f) {
+         if (!lp_linear_init_tint(&tint, jit.tex[0], width, c, rgba_order)) {
+            if (LP_DEBUG & DEBUG_LINEAR2)
+               debug_printf("  -- tint out of range\n");
+            goto fail;
+         }
+         jit.tex[0] = &tint.base;
+      }
    }
 
    /* JIT function already does blending */
