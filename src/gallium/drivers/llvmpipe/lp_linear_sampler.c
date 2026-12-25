@@ -498,6 +498,8 @@ exact_coord4(const struct lp_linear_coord *coord, __m128 x4, int y)
    a = _mm_add_ps(a, _mm_mul_ps(_mm_set1_ps(coord->dadx), x4));
    a = _mm_add_ps(a, _mm_set1_ps(coord->dady * (float)y));
    a = _mm_mul_ps(a, _mm_set1_ps(coord->scale));
+   a = _mm_min_ps(_mm_max_ps(a, _mm_set1_ps(coord->min)),
+                  _mm_set1_ps(coord->max));
 
    /* Round to nearest even: adding 1.5 * 2^23 leaves the integer in the low
     * mantissa bits, for up to the 16384 texels lp_linear_init_sampler()
@@ -778,11 +780,86 @@ sampler_is_nearest(const struct lp_linear_sampler *samp,
 }
 
 
+/* Does clamping the texel coordinate dadx * x + dady * y + a0 to min..max
+ * leave every pixel of the rectangle on the texel it is on?
+ */
+static bool
+subset_is_noop(float dadx, float dady, float a0, int x0, int y0,
+               int width, int height, float min, float max)
+{
+   for (unsigned i = 0; i < 4; i++) {
+      const float a = dadx * (float)(x0 + (i & 1 ? width - 1 : 0)) +
+                      dady * (float)(y0 + (i & 2 ? height - 1 : 0)) + a0;
+      if (floorf(a) != floorf(CLAMP(a, min, max)))
+         return false;
+   }
+   return true;
+}
+
+
+/* The general path's arithmetic: to float, times the color, and back with
+ * the rounding of lp_build_conv().
+ */
+static const uint32_t *
+fetch_tint(struct lp_linear_elem *elem)
+{
+   struct lp_linear_tint *tint = (struct lp_linear_tint *)elem;
+   const uint32_t *texels = tint->texels->fetch(tint->texels);
+   const __m128 color = _mm_loadu_ps(tint->color);
+   const __m128 from_unorm = _mm_set1_ps(1.0f / 255.0f);
+   const __m128 to_unorm = _mm_set1_ps(255.0f);
+   /* as in exact_coord4() */
+   const __m128 round = _mm_set1_ps(12582912.0f);
+   const __m128i round_bits = _mm_set1_epi32(0x4b400000);
+   const __m128i zero = _mm_setzero_si128();
+
+   for (int i = 0; i < tint->width; i += 4) {
+      const __m128i t = _mm_loadu_si128((const __m128i *)&texels[i]);
+      const __m128i lo = _mm_unpacklo_epi8(t, zero);
+      const __m128i hi = _mm_unpackhi_epi8(t, zero);
+      __m128i p[4] = {
+         _mm_unpacklo_epi16(lo, zero), _mm_unpackhi_epi16(lo, zero),
+         _mm_unpacklo_epi16(hi, zero), _mm_unpackhi_epi16(hi, zero),
+      };
+      for (unsigned j = 0; j < 4; j++) {
+         __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(p[j]), from_unorm);
+         f = _mm_mul_ps(_mm_mul_ps(f, color), to_unorm);
+         p[j] = _mm_sub_epi32(_mm_castps_si128(_mm_add_ps(f, round)),
+                              round_bits);
+      }
+      _mm_store_si128((__m128i *)&tint->row[i],
+                      _mm_packus_epi16(_mm_packs_epi32(p[0], p[1]),
+                                       _mm_packs_epi32(p[2], p[3])));
+   }
+   return tint->row;
+}
+
+
+/* Returns false if the color is not in 0..1. */
+bool
+lp_linear_init_tint(struct lp_linear_tint *tint,
+                    struct lp_linear_elem *texels, int width,
+                    const float color[4], bool rgba_order)
+{
+   for (unsigned i = 0; i < 4; i++) {
+      if (!(color[i] >= 0.0f && color[i] <= 1.0f))
+         return false;
+      tint->color[rgba_order || i == 3 ? i : 2 - i] = color[i];
+   }
+   tint->texels = texels;
+   tint->width = width;
+   tint->base.fetch = fetch_tint;
+   return true;
+}
+
+
 /* XXX: Lots of static-state parameters being passed in here but very
  * little info is extracted from each one.  Consolidate it all down to
  * something succinct in the prepare phase?
  *
  * exact: texture handles, whose LINEAR filtering must match the general path.
+ * subset: with exact, NULL or what to clamp the texcoord to: min s, min t,
+ * max s, max t.
  */
 bool
 lp_linear_init_sampler(struct lp_linear_sampler *samp,
@@ -794,7 +871,8 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
                        const float (*dadx)[4],
                        const float (*dady)[4],
                        bool rgba_order,
-                       bool exact)
+                       bool exact,
+                       const float *subset)
 {
    const struct lp_tgsi_channel_info *schan = &info->coord[0];
    const struct lp_tgsi_channel_info *tchan = &info->coord[1];
@@ -855,6 +933,28 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
       }
    }
 
+   /* Texel coordinates. */
+   float bounds[4] = { -1e30f, -1e30f, 1e30f, 1e30f };
+   if (subset) {
+      for (unsigned i = 0; i < 4; i++) {
+         bounds[i] = subset[i] * (float)(i & 1 ? texture->height :
+                                                 texture->width);
+         if (!(fabsf(bounds[i]) <= 16384.0f))
+            return false;
+      }
+      if (bounds[0] > bounds[2] || bounds[1] > bounds[3])
+         return false;
+
+      /* The nearest samplers don't clamp to it, so it must not matter. */
+      if (sampler_state->sampler_state.min_img_filter !=
+          PIPE_TEX_FILTER_LINEAR &&
+          !(subset_is_noop(fdsdx, fdsdy, s0 * width_oow, x0, y0,
+                           width, height, bounds[0], bounds[2]) &&
+            subset_is_noop(fdtdx, fdtdy, t0 * height_oow, x0, y0,
+                           width, height, bounds[1], bounds[3])))
+         return false;
+   }
+
    samp->texture = texture;
    samp->width = width;
 
@@ -888,10 +988,12 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
    if (exact &&
        sampler_state->sampler_state.min_img_filter == PIPE_TEX_FILTER_LINEAR) {
       const struct lp_linear_coord s =
-         { s0, dsdx, dsdy, width_oow * 256.0f };
+         { s0, dsdx, dsdy, width_oow * 256.0f,
+           bounds[0] * 256.0f, bounds[2] * 256.0f };
 
       samp->exact.t = (struct lp_linear_coord)
-         { t0, dtdx, dtdy, height_oow * 256.0f };
+         { t0, dtdx, dtdy, height_oow * 256.0f,
+           bounds[1] * 256.0f, bounds[3] * 256.0f };
       samp->exact.x = x0;
       samp->exact.y = y0;
 

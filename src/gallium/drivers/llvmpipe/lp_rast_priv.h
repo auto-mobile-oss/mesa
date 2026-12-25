@@ -300,6 +300,11 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
    }
 }
 
+bool
+lp_rast_try_linear(struct lp_rasterizer_task *task,
+                   const struct lp_rast_shader_inputs *inputs,
+                   unsigned x, unsigned y, unsigned width, unsigned height);
+
 void
 lp_rast_triangle_1(struct lp_rasterizer_task *, const union lp_rast_cmd_arg);
 

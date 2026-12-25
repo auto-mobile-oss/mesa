@@ -330,6 +330,10 @@ lp_rast_shade_tile(struct lp_rasterizer_task *task,
       return;
    }
 
+   if (lp_rast_try_linear(task, inputs, tile_x, tile_y,
+                          task->width, task->height))
+      return;
+
    const struct lp_fragment_shader_variant *variant = state->variant;
 
    unsigned view_index = inputs->view_index;
