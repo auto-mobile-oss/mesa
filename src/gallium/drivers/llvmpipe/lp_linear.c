@@ -223,6 +223,31 @@ init_blur(const struct lp_rast_state *state, struct lp_linear_blur *blur,
 }
 
 
+/* Copy rows of a texture to a color buffer.  The rows of a tile are far
+ * apart, so the hardware does not prefetch them.
+ */
+static void
+copy_rows(uint8_t *restrict dst, unsigned dst_stride,
+          const uint8_t *restrict src, unsigned src_stride,
+          unsigned bytes, unsigned height)
+{
+   for (unsigned y = 0; y < height; y++) {
+#if defined(__GNUC__)
+      const unsigned ahead = 4;
+      if (y + ahead < height) {
+         for (unsigned i = 0; i < bytes; i += 64) {
+            __builtin_prefetch(src + (size_t)ahead * src_stride + i);
+            __builtin_prefetch(dst + (size_t)ahead * dst_stride + i, 1);
+         }
+      }
+#endif
+      memcpy(dst, src, bytes);
+      dst += dst_stride;
+      src += src_stride;
+   }
+}
+
+
 /*
  * Run our configurable linear shader pipeline:
  * x,y is the surface position of the linear region, width, height is the size.
@@ -424,6 +449,21 @@ lp_fs_linear_run(const struct lp_rast_state *state,
             goto fail;
          }
          jit.tex[0] = &tint.base;
+      }
+   }
+
+   /* A 1:1 copy that replaces what is there? */
+   if (handles && variant->opaque && !key->alpha.enabled &&
+       key->blend.rt[0].colormask == 0xf &&
+       (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+        key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM)) {
+      uint8_t *dst = color + x * 4 + y * stride;
+      unsigned src_stride;
+      const uint8_t *src = lp_linear_get_rows(jit.tex[0], &samp[0],
+                                              &src_stride);
+      if (src) {
+         copy_rows(dst, stride, src, src_stride, width * 4, height);
+         return true;
       }
    }
 
