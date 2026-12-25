@@ -40,6 +40,7 @@
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
 #include "lp_stretch.h"
+#include "lp_filter.h"
 
 
 #if UTIL_SSE2_INTRINSICS
@@ -288,15 +289,18 @@ lp_fs_linear_run(const struct lp_rast_state *state,
    if (handles && variant->shader->linear_tint >= 0) {
       const int input = variant->shader->linear_tint;
       float c[4];
+      const unsigned comps = variant->shader->linear_coverage ? 1 : 4;
       memcpy(c, a0[input + 1], sizeof c);
       if (variant->shader->inputs[input].interp != LP_INTERP_CONSTANT) {
-         for (unsigned i = 0; i < 4; i++) {
+         for (unsigned i = 0; i < comps; i++) {
             /* Not a constant color?  (NaN isn't either.) */
             if (!(dadx[input + 1][i] == 0.0f && dady[input + 1][i] == 0.0f))
                goto fail;
             c[i] *= oow;
          }
       }
+      if (variant->shader->linear_coverage)
+         c[1] = c[2] = c[3] = c[0];
       if (c[0] != 1.0f || c[1] != 1.0f || c[2] != 1.0f || c[3] != 1.0f) {
          if (!lp_linear_init_tint(&tint, jit.tex[0], width, c, rgba_order,
                                   variant->shader->linear_mask)) {
@@ -306,6 +310,20 @@ lp_fs_linear_run(const struct lp_rast_state *state,
          }
          jit.tex[0] = &tint.base;
       }
+   }
+
+   if (handles && variant->shader->linear_filter) {
+      const struct lp_jit_buffer *uniforms =
+         &state->jit_resources.constants[0];
+
+      if (uniforms->num_elements < LP_FILTER_NUM_UNIFORMS ||
+          !lp_linear_init_filter(&tint, jit.tex[0], width, uniforms->f,
+                                 rgba_order)) {
+         if (LP_DEBUG & DEBUG_LINEAR2)
+            debug_printf("  -- init_filter failed\n");
+         goto fail;
+      }
+      jit.tex[0] = &tint.base;
    }
 
    /* JIT function already does blending */
