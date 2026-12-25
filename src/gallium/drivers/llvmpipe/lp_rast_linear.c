@@ -66,6 +66,9 @@ lp_rast_linear_clear(struct lp_rasterizer_task *task,
  * For bins that also hold triangles: run the scanline version of the shader
  * on a rectangle of the tile, in window coordinates.  Returns false if there
  * is none, or it can't do this primitive.
+ *
+ * It writes one sample of one layer and counts nothing for queries, and these
+ * bins can hold a whole query, which num_active_queries leaves out.
  */
 bool
 lp_rast_try_linear(struct lp_rasterizer_task *task,
@@ -77,6 +80,9 @@ lp_rast_try_linear(struct lp_rasterizer_task *task,
 
    return state->variant->jit_linear &&
           scene->permit_linear_rasterizer &&
+          scene->fb_max_samples <= 1 &&
+          scene->fb_max_layer == 0 &&
+          !scene->had_queries &&
           !scene->num_active_queries &&
           !(LP_PERF & PERF_NO_RAST_LINEAR) &&
           state->variant->jit_linear(state, x, y, width, height,
