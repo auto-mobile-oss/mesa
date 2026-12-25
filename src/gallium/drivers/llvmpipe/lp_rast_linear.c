@@ -62,6 +62,32 @@ lp_rast_linear_clear(struct lp_rasterizer_task *task,
 }
 
 
+/*
+ * For bins that also hold triangles: run the scanline version of the shader
+ * on a rectangle of the tile, in window coordinates.  Returns false if there
+ * is none, or it can't do this primitive.
+ */
+bool
+lp_rast_try_linear(struct lp_rasterizer_task *task,
+                   const struct lp_rast_shader_inputs *inputs,
+                   unsigned x, unsigned y, unsigned width, unsigned height)
+{
+   const struct lp_scene *scene = task->scene;
+   const struct lp_rast_state *state = task->state;
+
+   return state->variant->jit_linear &&
+          scene->permit_linear_rasterizer &&
+          !scene->num_active_queries &&
+          !(LP_PERF & PERF_NO_RAST_LINEAR) &&
+          state->variant->jit_linear(state, x, y, width, height,
+                                     GET_A0(inputs),
+                                     GET_DADX(inputs),
+                                     GET_DADY(inputs),
+                                     scene->cbufs[0].map,
+                                     scene->cbufs[0].stride);
+}
+
+
 /* Run the scanline version of the shader across the whole tile.
  */
 static void

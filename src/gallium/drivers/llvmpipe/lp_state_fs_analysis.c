@@ -447,23 +447,6 @@ match_handle(nir_def *def, struct lp_linear_handle *handle)
 }
 
 
-/* Is src a deref of the only variable of a mode, at slot 0, with this type? */
-static bool
-is_only_var(nir_shader *nir, nir_variable_mode mode, nir_src src,
-            const struct glsl_type *type)
-{
-   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(src));
-
-   nir_foreach_variable_with_modes(other, nir, mode) {
-      if (other != var)
-         return false;
-   }
-   return var && var->data.mode == mode && var->type == type &&
-          !var->data.location_frac && !var->data.driver_location &&
-          !var->data.index;
-}
-
-
 /* Is def all of src, unmodified (through moves at most)? */
 static bool
 is_same_vec(nir_def *def, nir_def *src)
@@ -480,12 +463,123 @@ is_same_vec(nir_def *def, nir_def *src)
 
 
 /*
- * Match the one lavapipe shader that the linear path takes, a plain copy of
- * a texture, with no other input, output or side effect:
+ * Is s a component of an input of this type and interpolation?  If so, set
+ * its index and the component.
+ */
+static bool
+match_input(const struct lp_fragment_shader *fs, nir_scalar s,
+            const struct glsl_type *type, enum lp_interp interp,
+            int *input, unsigned *comp)
+{
+   if (!nir_scalar_is_intrinsic(s) ||
+       nir_scalar_intrinsic_op(s) != nir_intrinsic_load_deref)
+      return false;
+
+   const nir_deref_instr *deref =
+      nir_src_as_deref(nir_def_as_intrinsic(s.def)->src[0]);
+   if (deref->deref_type != nir_deref_type_var)
+      return false;
+
+   const nir_variable *var = deref->var;
+   if (var->data.mode != nir_var_shader_in || var->type != type ||
+       var->data.location < VARYING_SLOT_VAR0 || var->data.location_frac ||
+       var->data.driver_location >= PIPE_MAX_SHADER_INPUTS ||
+       fs->inputs[var->data.driver_location].interp != interp)
+      return false;
+
+   *input = var->data.driver_location;
+   *comp = s.comp;
+   return true;
+}
+
+
+/*
+ * Match one output channel: the texel's, or that times the same channel of
+ * a flat vec4 input.  Sets tint to the input, or -1.
+ */
+static bool
+match_texel(const struct lp_fragment_shader *fs, nir_scalar s,
+            nir_def *texel, unsigned chan, int *tint)
+{
+   const nir_scalar want = nir_get_scalar(texel, chan);
+
+   *tint = -1;
+   if (nir_scalar_equal(s, want))
+      return true;
+
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fmul)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      unsigned comp;
+      if (nir_scalar_equal(nir_scalar_chase_alu_src(s, i), want) &&
+          match_input(fs, nir_scalar_chase_alu_src(s, !i), glsl_vec4_type(),
+                      LP_INTERP_CONSTANT, tint, &comp))
+         return comp == chan;
+   }
+   return false;
+}
+
+
+/* If s is op of something and a component of a flat vec4 input, set input
+ * and return the something in s.
+ */
+static bool
+match_bound(const struct lp_fragment_shader *fs, nir_scalar *s,
+            nir_op op, unsigned want_comp, int *input)
+{
+   if (!nir_scalar_is_alu(*s) || nir_scalar_alu_op(*s) != op)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      unsigned comp;
+      if (match_input(fs, nir_scalar_chase_alu_src(*s, i), glsl_vec4_type(),
+                      LP_INTERP_CONSTANT, input, &comp) &&
+          comp == want_comp) {
+         *s = nir_scalar_chase_alu_src(*s, !i);
+         return true;
+      }
+   }
+   return false;
+}
+
+
+/*
+ * Match one texture coordinate: that component of a perspective vec2 input,
+ * or that clamped to a flat vec4 input's (min s, min t, max s, max t).  Sets
+ * subset to the latter, or -1.
+ */
+static bool
+match_texcoord(const struct lp_fragment_shader *fs, nir_scalar s,
+               unsigned chan, int *coord, int *subset)
+{
+   unsigned comp;
+
+   *subset = -1;
+   if (nir_scalar_is_alu(s)) {
+      int min, max;
+      if (!match_bound(fs, &s, nir_op_fmin, chan + 2, &max) ||
+          !match_bound(fs, &s, nir_op_fmax, chan, &min) || min != max)
+         return false;
+      *subset = min;
+   }
+   return match_input(fs, s, glsl_vec2_type(), LP_INTERP_PERSPECTIVE,
+                      coord, &comp) && comp == chan;
+}
+
+
+/*
+ * Match the lavapipe shaders that the linear path takes, which copy a
+ * texture with no other effect:
  *
- *    color = texture(sampler, texcoord);
+ *    color = texture(sampler, texcoord [, bias]) [* tint];
  *
- * Notes in fs where its descriptors are, and the texture info that
+ * where texcoord can be clamped to a rectangle, and that and the tint are
+ * flat inputs.  This is most of how Skia draws images.  Any bias will do: it
+ * does nothing on the textures that read_linear_texture() accepts, which have
+ * one level and one filter.
+ *
+ * Notes in fs where the descriptors and inputs are, and the texture info that
  * llvmpipe_nir_fn_is_linear_compat() would.
  */
 static bool
@@ -511,23 +605,40 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
       } else if (instr->type != nir_instr_type_deref &&
                  instr->type != nir_instr_type_load_const &&
                  instr->type != nir_instr_type_alu) {
-         /* The checks below let only the handles use constants and ALU. */
+         /* The checks below let only what they match use constants and ALU. */
          return false;
       }
    }
 
-   /* The output is the texel... */
+   /* The output is the texel, maybe tinted... */
    if (!tex || !store || nir_intrinsic_write_mask(store) != 0xf ||
-       !is_same_vec(store->src[1].ssa, &tex->def) ||
-       !is_only_var(nir, nir_var_shader_out, store->src[0], glsl_vec4_type()) ||
        nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0))
       return false;
 
-   /* ... of a plain 2D lookup: no bias, lod, offset, ... */
+   const nir_variable *out = nir_intrinsic_get_var(store, 0);
+   if (!out || out->data.mode != nir_var_shader_out ||
+       out->type != glsl_vec4_type() || out->data.location_frac ||
+       out->data.driver_location || out->data.index ||
+       store->src[1].ssa->num_components != 4 ||
+       tex->def.num_components != 4)
+      return false;
+
+   for (unsigned i = 0; i < 4; i++) {
+      int tint;
+      if (!match_texel(fs, nir_scalar_resolved(store->src[1].ssa, i),
+                       &tex->def, i, &tint) ||
+          (i && tint != fs->linear_tint))
+         return false;
+      fs->linear_tint = tint;
+   }
+
+   /* ... of a 2D lookup with no lod, offset, ... */
    const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
    const int s = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
-   if (tex->op != nir_texop_tex || tex->num_srcs != 3 ||
+   const int b = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (tex->op != (b < 0 ? nir_texop_tex : nir_texop_txb) ||
+       tex->num_srcs != (b < 0 ? 3 : 4) ||
        c < 0 || t < 0 || s < 0 ||
        tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->coord_components != 2 ||
        tex->is_shadow || tex->is_sparse || tex->dest_type != nir_type_float32 ||
@@ -535,20 +646,22 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
        !match_handle(tex->src[s].src.ssa, &fs->linear_samp))
       return false;
 
-   /* ... at the input, an ordinary perspective varying. */
-   const nir_scalar st = nir_scalar_resolved(tex->src[c].src.ssa, 0);
-   if (!nir_scalar_is_intrinsic(st) ||
-       nir_scalar_intrinsic_op(st) != nir_intrinsic_load_deref ||
-       !is_same_vec(tex->src[c].src.ssa, st.def) ||
-       !is_only_var(nir, nir_var_shader_in,
-                    nir_def_as_intrinsic(st.def)->src[0], glsl_vec2_type()) ||
-       nir->info.inputs_read < VARYING_BIT_VAR(0) ||
-       fs->inputs[0].interp != LP_INTERP_PERSPECTIVE)
-      return false;
+   /* ... at an ordinary perspective varying, maybe clamped. */
+   for (unsigned i = 0; i < 2; i++) {
+      int coord, subset;
+      if (!match_texcoord(fs, nir_scalar_resolved(tex->src[c].src.ssa, i),
+                          i, &coord, &subset) ||
+          (i && (coord != fs->info.tex[0].coord[0].u.index ||
+                 subset != fs->linear_subset)))
+         return false;
+      fs->linear_subset = subset;
+      fs->info.tex[0].coord[0].u.index = coord;
+   }
 
+   const unsigned coord = fs->info.tex[0].coord[0].u.index;
    fs->info.tex[0] = (struct lp_tgsi_texture_info) {
-      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0 },
-                 { .file = TGSI_FILE_INPUT, .swizzle = 1 } },
+      .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0, .u.index = coord },
+                 { .file = TGSI_FILE_INPUT, .swizzle = 1, .u.index = coord } },
       .target = TGSI_TEXTURE_2D,
       .modifier = LP_BLD_TEX_MODIFIER_NONE,
    };

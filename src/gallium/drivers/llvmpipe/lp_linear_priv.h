@@ -13,10 +13,11 @@ struct lp_linear_elem {
 
 
 /* A texture coordinate in 1/256 texel at framebuffer position (x, y):
- * (a0 + dadx * x + dady * y) * scale.
+ * (a0 + dadx * x + dady * y) * scale, clamped to min..max.
  */
 struct lp_linear_coord {
    float a0, dadx, dady, scale;
+   float min, max;
 };
 
 
@@ -78,6 +79,17 @@ struct lp_linear_interp {
 #endif
 
    int width;                   /* rounded up to multiple of 4 */
+
+   alignas(16) uint32_t row[64];
+};
+
+
+/* The texels of another element times a color. */
+struct lp_linear_tint {
+   struct lp_linear_elem base;
+   struct lp_linear_elem *texels;
+   int width;
+   float color[4];              /* in the texels' channel order */
 
    alignas(16) uint32_t row[64];
 };
@@ -164,7 +176,12 @@ lp_linear_init_sampler(struct lp_linear_sampler *samp,
                        const float (*a0)[4],
                        const float (*dadx)[4],
                        const float (*dady)[4], bool rgba_order,
-                       bool exact);
+                       bool exact, const float *subset);
+
+bool
+lp_linear_init_tint(struct lp_linear_tint *tint,
+                    struct lp_linear_elem *texels, int width,
+                    const float color[4], bool rgba_order);
 
 
 bool

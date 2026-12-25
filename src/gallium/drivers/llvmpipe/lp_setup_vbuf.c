@@ -165,6 +165,45 @@ rect(struct lp_setup_context *setup,
 }
 
 
+/*
+ * Do six vertices agree on every flat input?  Then it doesn't matter which of
+ * them a rectangle takes those from.
+ */
+static bool
+same_flat_inputs(const struct lp_setup_context *setup,
+                 const float (*const v[6])[4])
+{
+   const struct lp_setup_variant_key *key = &setup->setup.variant->key;
+
+   for (unsigned i = 0; i < key->num_inputs; i++) {
+      if (key->inputs[i].interp != LP_INTERP_CONSTANT)
+         continue;
+      const unsigned slot = key->inputs[i].src_index;
+      u_foreach_bit(c, key->inputs[i].usage_mask) {
+         for (unsigned j = 1; j < 6; j++) {
+            /* as bits: flat inputs can be integers */
+            if (memcmp(&v[j][slot][c], &v[0][slot][c], sizeof(float)) != 0)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+
+/* Two triangles of a list that has flat inputs. */
+static void
+flat_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
+{
+   if (setup->permit_linear_rasterizer && same_flat_inputs(setup, v)) {
+      rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
+   } else {
+      setup->triangle(setup, v[0], v[1], v[2]);
+      setup->triangle(setup, v[3], v[4], v[5]);
+   }
+}
+
+
 /**
  * draw elements / indexed primitives
  */
@@ -223,7 +262,19 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && !uses_constant_interp) {
+      if (nr % 6 == 0 && uses_constant_interp) {
+         for (i = 5; i < nr; i += 6) {
+            const float (*const v[6])[4] = {
+               get_vert(vertex_buffer, indices[i-5], stride),
+               get_vert(vertex_buffer, indices[i-4], stride),
+               get_vert(vertex_buffer, indices[i-3], stride),
+               get_vert(vertex_buffer, indices[i-2], stride),
+               get_vert(vertex_buffer, indices[i-1], stride),
+               get_vert(vertex_buffer, indices[i-0], stride),
+            };
+            flat_rect(setup, v);
+         }
+      } else if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, indices[i-5], stride),
@@ -431,7 +482,19 @@ lp_setup_draw_arrays(struct vbuf_render *vbr, uint start, uint nr)
       break;
 
    case MESA_PRIM_TRIANGLES:
-      if (nr % 6 == 0 && !uses_constant_interp) {
+      if (nr % 6 == 0 && uses_constant_interp) {
+         for (i = 5; i < nr; i += 6) {
+            const float (*const v[6])[4] = {
+               get_vert(vertex_buffer, i-5, stride),
+               get_vert(vertex_buffer, i-4, stride),
+               get_vert(vertex_buffer, i-3, stride),
+               get_vert(vertex_buffer, i-2, stride),
+               get_vert(vertex_buffer, i-1, stride),
+               get_vert(vertex_buffer, i-0, stride),
+            };
+            flat_rect(setup, v);
+         }
+      } else if (nr % 6 == 0) {
          for (i = 5; i < nr; i += 6) {
             rect(setup,
                  get_vert(vertex_buffer, i-5, stride),

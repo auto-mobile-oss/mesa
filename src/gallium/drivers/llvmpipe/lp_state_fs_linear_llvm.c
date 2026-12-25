@@ -151,7 +151,9 @@ llvm_fragment_body(struct lp_build_context *bld,
     * Advance inputs
     */
    unsigned i;
-   for (i = 0; i < util_bitcount64(nir->info.inputs_read); ++i) {
+   const unsigned nr_inputs =
+      shader->is_handle_copy ? 0 : util_bitcount64(nir->info.inputs_read);
+   for (i = 0; i < nr_inputs; ++i) {
       inputs[i] =
          lp_build_pointer_get2(builder, bld->vec_type, inputs_ptrs[i], sampler->counter);
       assert(LLVMTypeOf(inputs[i]) == bld->vec_type);
@@ -397,6 +399,10 @@ llvmpipe_fs_variant_linear_llvm(struct llvmpipe_context *lp,
    LLVMValueRef inputs_ptrs[LP_MAX_LINEAR_INPUTS];
 
    nir_foreach_shader_in_variable(var, nir) {
+      /* Only the samplers read the inputs of a texture copy. */
+      if (shader->is_handle_copy)
+         break;
+
       unsigned slots = nir_variable_count_slots(var, var->type);
 
       for (unsigned s = 0; s < slots; s++) {
