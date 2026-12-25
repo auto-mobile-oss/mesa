@@ -40,7 +40,6 @@
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
 #include "lp_stretch.h"
-#include "lp_stream.h"
 
 
 #if UTIL_SSE2_INTRINSICS
@@ -102,6 +101,31 @@ init_blur(const struct lp_rast_state *state, struct lp_linear_blur *blur,
                              (const float *[2]) { dadx[input], dadx[input2] },
                              (const float *[2]) { dady[input], dady[input2] },
                              uniforms->f[LP_BLUR_MIX], rgba_order);
+}
+
+
+/* Copy rows of a texture to a color buffer.  The rows of a tile are far
+ * apart, so the hardware does not prefetch them.
+ */
+static void
+copy_rows(uint8_t *restrict dst, unsigned dst_stride,
+          const uint8_t *restrict src, unsigned src_stride,
+          unsigned bytes, unsigned height)
+{
+   for (unsigned y = 0; y < height; y++) {
+#if defined(__GNUC__)
+      const unsigned ahead = 4;
+      if (y + ahead < height) {
+         for (unsigned i = 0; i < bytes; i += 64) {
+            __builtin_prefetch(src + (size_t)ahead * src_stride + i);
+            __builtin_prefetch(dst + (size_t)ahead * dst_stride + i, 1);
+         }
+      }
+#endif
+      memcpy(dst, src, bytes);
+      dst += dst_stride;
+      src += src_stride;
+   }
 }
 
 
@@ -319,7 +343,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
       const uint8_t *src = lp_linear_get_rows(jit.tex[0], &samp[0],
                                               &src_stride);
       if (src) {
-         lp_stream_copy(dst, stride, src, src_stride, width * 4, height);
+         copy_rows(dst, stride, src, src_stride, width * 4, height);
          return true;
       }
    }
