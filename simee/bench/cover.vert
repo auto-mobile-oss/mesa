@@ -1,6 +1,6 @@
 #version 450
-// Instances of a quad for cover.frag, on a 1000x1000 frame. Of eight, five have a coverage of one and two a
-// lower one, both constant, which llvmpipe has a fast path for. The other's has a gradient.
+// Instances of a quad for cover.frag, on a 1000x1000 frame. Of eight, two have a coverage of one and five a
+// lower one, all constant, which llvmpipe has a fast path for. The other's has a gradient.
 layout(location = 0) in vec2 inPosition;
 layout(location = 1) in vec2 texCoord;
 layout(location = 0) out vec2 uv;
@@ -19,5 +19,5 @@ void main() {
     gl_Position = vec4((pos + texCoord * size) / 500.0 - 1.0, 0, 1);
     uv = vec2(rnd(), rnd()) * 0.8 + texCoord * size / 1000.0 * mix(0.4, 2.0, rnd());
     int i = gl_InstanceIndex % 8;
-    coverage = i < 5 ? 1.0 : i < 7 ? rnd() : texCoord.x;
+    coverage = i < 2 ? 1.0 : i < 7 ? rnd() : texCoord.x;
 }

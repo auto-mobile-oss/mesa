@@ -405,9 +405,9 @@ int main(int argc, char** argv) {
     // blur.frag and mix.frag name these.
     const float BLUR[32] = {[4] = 0.9f, [9] = 1.1f, [12] = 0.02f, [13] = -0.03f, [14] = 1, [16] = 0.0031f,
                             [28] = blur == 3 ? 0 : blur == 2 ? 1 : 0.35f};
-    // filter.frag names these: the color, and the factors.
-    const float FILTER[24] = {[4] = 0.3f, [5] = 0.45f, [6] = 0.1f, [7] = 0.8f, [20] = filter == 2 ? 0.25f : 0,
-                              [21] = filter == 2 ? 0.5f : 0, [22] = filter == 2 ? 0.4f : 1,
+    // filter.frag names these: the color, and the factors. All of them together go past 1.
+    const float FILTER[24] = {[4] = 0.3f, [5] = 0.45f, [6] = 0.1f, [7] = 0.8f, [20] = filter == 2 ? 0.9f : 0,
+                              [21] = filter == 2 ? 0.8f : 0, [22] = filter == 2 ? 0.4f : 1,
                               [23] = filter == 2 ? -0.3f : 0};
     const void* push_data = filter ? FILTER : blur ? BLUR : stretch ? STRETCH : PUSH;
     const uint32_t push_size = filter ? sizeof FILTER : blur ? sizeof BLUR : stretch ? sizeof STRETCH : sizeof PUSH;

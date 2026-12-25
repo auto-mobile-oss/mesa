@@ -1266,7 +1266,10 @@ fetch_filter(struct lp_linear_elem *elem)
 }
 
 
-/* Returns false if a uniform is not an ordinary number. */
+/* Returns false if a uniform is not an ordinary number, or if it would make
+ * the difference between a filtered texel and the general path's, at most
+ * 1/255, more than twice as large.
+ */
 bool
 lp_linear_init_filter(struct lp_linear_tint *tint,
                       struct lp_linear_elem *texels, int width,
@@ -1275,15 +1278,16 @@ lp_linear_init_filter(struct lp_linear_tint *tint,
    const float *color = &uniforms[LP_FILTER_COLOR];
    const float *factors = &uniforms[LP_FILTER_FACTORS];
 
-   for (unsigned i = 0; i < 4; i++) {
-      /* NaN fails too. */
-      if (!(fabsf(color[i]) <= 1024.0f && fabsf(factors[i]) <= 1024.0f))
-         return false;
-      tint->color[rgba_order || i == 3 ? i : 2 - i] = color[i];
-   }
    tint->constant = factors[0];
    tint->of_alpha = factors[2];
    tint->of_texel = factors[1] + factors[3] * color[3];
+   for (unsigned i = 0; i < 4; i++) {
+      /* NaN fails too. */
+      if (!(fabsf(color[i]) <= 1024.0f && fabsf(factors[i]) <= 1024.0f &&
+            fabsf(color[i] * tint->of_alpha) + fabsf(tint->of_texel) <= 2.0f))
+         return false;
+      tint->color[rgba_order || i == 3 ? i : 2 - i] = color[i];
+   }
    tint->texels = texels;
    tint->width = width;
    tint->clear = _mm_cvtsi128_si32(filter4(_mm_setzero_si128(), tint));
