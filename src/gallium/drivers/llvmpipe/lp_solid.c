@@ -141,7 +141,8 @@ match_input(nir_scalar s, unsigned comp)
    if (intrin->intrinsic != nir_intrinsic_load_deref)
       return NULL;
    const nir_variable *var = nir_intrinsic_get_var(intrin, 0);
-   return var && var->data.mode == nir_var_shader_in ? var : NULL;
+   return var && var->data.mode == nir_var_shader_in &&
+          var->data.location_frac == 0 ? var : NULL;
 }
 
 
@@ -336,6 +337,14 @@ lp_setup_solid(const struct lp_setup_context *setup,
       const float radius = a0[core_input + 1][2];
       if (!(radius > 2.0f && radius < 4096.0f) || a0[0][3] != 1.0f)
          return;
+      /* The interpolation's rounding grows with the gradient.  Skia's edge
+       * distance changes by 1 / radius a pixel.
+       */
+      for (unsigned c = 0; c < 2; c++) {
+         if (!(radius * (fabsf(dadx[core_input + 1][c]) +
+                         fabsf(dady[core_input + 1][c])) < 8.0f))
+            return;
+      }
       core_limit = 1.0f - (1.0f + 1.0f / 64) / radius;
       core_limit *= core_limit;
 

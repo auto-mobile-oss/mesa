@@ -131,6 +131,10 @@ for b in new new-nolinear; do
       --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
     echo "$b, $shader, untimed: $line"
   done
+  # Not a multiple of 4, so blocks and tiles at the right and bottom are cut off.
+  quadbench "$b" round-cut "$out/round.spv" --width 997 --height 990 --scaled --instances 150 \
+    --frames 1 --warmup 0 --dump "$out/round-cut-$b.rgba"
+  echo "$b, round-cut, untimed: $line"
   quadbench "$b" glyph-bgra "$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 \
     --frames 1 --warmup 0 --bgra --dump "$out/glyph-bgra-$b.rgba"
   echo "$b, glyph-bgra, untimed: $line"
@@ -241,6 +245,7 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("solid shapes, BGRA8 target", "solid-bgra", 0, ("new",), "new-nolinear"),
           ("rounded edges", "round", 0, ("new",), "new-nolinear"),
           ("rounded edges, against the release", "round", 0, ("new",), "base"),
+          ("rounded edges, 997x990 target", "round-cut", 0, ("new",), "new-nolinear"),
           ("rounded edges, BGRA8 target", "round-bgra", 0, ("new",), "new-nolinear"),
           ("images", "image", 2, ("new",), "new-nolinear"),
           ("glyphs", "glyph", 0, ("new",), "new-nolinear"),
