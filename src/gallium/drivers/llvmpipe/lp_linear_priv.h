@@ -106,6 +106,12 @@ struct lp_linear_tint {
    float color[4];              /* in the texels' channel order */
    uint32_t white;              /* a texel of all ones times the color */
 
+   /* For lp_linear_init_filter(): color times (constant + of_alpha * the
+    * texel's alpha), plus of_texel times the texel.
+    */
+   float constant, of_alpha, of_texel;
+   uint32_t clear;              /* what a texel of zeros gives */
+
    alignas(16) uint32_t row[64];
 };
 
@@ -247,6 +253,11 @@ bool
 lp_linear_init_tint(struct lp_linear_tint *tint,
                     struct lp_linear_elem *texels, int width,
                     const float color[4], bool rgba_order, bool mask);
+
+bool
+lp_linear_init_filter(struct lp_linear_tint *tint,
+                      struct lp_linear_elem *texels, int width,
+                      const float *uniforms, bool rgba_order);
 
 
 bool

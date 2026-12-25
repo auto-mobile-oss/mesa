@@ -33,6 +33,7 @@
 #include "lp_state.h"
 #include "lp_stretch.h"
 #include "lp_blur.h"
+#include "lp_filter.h"
 #include "nir.h"
 
 /*
@@ -497,15 +498,17 @@ match_input(const struct lp_fragment_shader *fs, nir_scalar s,
 
 /*
  * Match output channel chan: the texel's texel_chan, or that times channel
- * chan of a vec4 input.  Sets tint to the input, or -1.
+ * chan of a vec4 input, or a float input.  Sets tint to the input, or -1.
  */
 static bool
 match_texel(const struct lp_fragment_shader *fs, nir_scalar s,
-            nir_def *texel, unsigned texel_chan, unsigned chan, int *tint)
+            nir_def *texel, unsigned texel_chan, unsigned chan, int *tint,
+            bool *coverage)
 {
    const nir_scalar want = nir_get_scalar(texel, texel_chan);
 
    *tint = -1;
+   *coverage = false;
    if (nir_scalar_equal(s, want))
       return true;
 
@@ -515,8 +518,16 @@ match_texel(const struct lp_fragment_shader *fs, nir_scalar s,
    for (unsigned i = 0; i < 2; i++) {
       const nir_scalar other = nir_scalar_chase_alu_src(s, !i);
       unsigned comp;
-      if (nir_scalar_equal(nir_scalar_chase_alu_src(s, i), want) &&
-          (match_input(fs, other, glsl_vec4_type(), LP_INTERP_CONSTANT,
+      if (!nir_scalar_equal(nir_scalar_chase_alu_src(s, i), want))
+         continue;
+      if (match_input(fs, other, glsl_float_type(), LP_INTERP_CONSTANT,
+                      tint, &comp) ||
+          match_input(fs, other, glsl_float_type(), LP_INTERP_PERSPECTIVE,
+                      tint, &comp)) {
+         *coverage = true;
+         return true;
+      }
+      if ((match_input(fs, other, glsl_vec4_type(), LP_INTERP_CONSTANT,
                        tint, &comp) ||
            match_input(fs, other, glsl_vec4_type(), LP_INTERP_PERSPECTIVE,
                        tint, &comp)))
@@ -536,11 +547,14 @@ match_color(struct lp_fragment_shader *fs, nir_def *color, nir_def *texel,
 {
    for (unsigned i = 0; i < 4; i++) {
       int tint;
+      bool coverage;
       if (!match_texel(fs, nir_scalar_resolved(color, i), texel,
-                       mask ? 0 : i, i, &tint) ||
-          (i && tint != fs->linear_tint))
+                       mask ? 0 : i, i, &tint, &coverage) ||
+          (i && (tint != fs->linear_tint ||
+                 coverage != fs->linear_coverage)))
          return false;
       fs->linear_tint = tint;
+      fs->linear_coverage = coverage;
    }
    fs->linear_mask = mask;
    return true;
@@ -655,7 +669,7 @@ set_copy_info(struct lp_fragment_shader *fs, unsigned coord)
  *    color = texture(sampler, texcoord [, bias])[.rrrr] [* tint];
  *
  * where texcoord can be clamped to a rectangle, which is a flat input, and the
- * tint is an input that is flat or has no gradient (lp_fs_linear_run() checks
+ * tint, a color or one float, is an input that is flat or has no gradient (lp_fs_linear_run() checks
  * that).  This is most of how Skia draws images, and with .rrrr glyphs and
  * other 8-bit masks.  Any bias will do: it does nothing on the textures that
  * read_linear_texture() accepts, which have one level and one filter.
@@ -1275,6 +1289,72 @@ match_texture_blur(nir_shader *nir, struct lp_fragment_shader *fs)
 
 
 /*
+ * Match the blend of a texel and a color that lp_filter.h describes.
+ */
+static bool
+match_texture_filter(nir_shader *nir, struct lp_fragment_shader *fs)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+
+   if (nir_start_block(impl) != nir_impl_last_block(impl) ||
+       nir->info.outputs_written != BITFIELD64_BIT(FRAG_RESULT_DATA0) ||
+       nir->info.fs.uses_discard || nir->info.writes_memory)
+      return false;
+
+   struct exprs *x = shader_exprs(impl, fs);
+   if (!x)
+      return false;
+
+#define ADD(a, b) expr(x, nir_op_fadd, 0, a, b, 0)
+#define MUL(a, b) expr(x, nir_op_fmul, 0, a, b, 0)
+#define UNIFORM(u) expr(x, EXPR_UNIFORM, (u) * 4, 0, 0, 0)
+#define TEXEL(c) expr(x, EXPR_TEXEL, c, 0, 0, 0)
+   bool ok = false;
+   nir_def *texcoord;
+   const unsigned input = ffs(x->inputs) - 1;
+
+   if (util_bitcount(x->inputs) == 1 && x->num_tex == 1 && x->store &&
+       match_store(nir, x->store) &&
+       (texcoord = match_lookup(x->tex[0], &fs->linear_tex,
+                                &fs->linear_samp))) {
+      const uint16_t *color = x->defs[x->store->src[1].ssa->index];
+      const unsigned of_color =
+         ADD(UNIFORM(LP_FILTER_FACTORS),
+             MUL(UNIFORM(LP_FILTER_FACTORS + 2), TEXEL(3)));
+      const unsigned of_texel =
+         ADD(UNIFORM(LP_FILTER_FACTORS + 1),
+             MUL(UNIFORM(LP_FILTER_FACTORS + 3),
+                 UNIFORM(LP_FILTER_COLOR + 3)));
+
+      ok = true;
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned want = ADD(MUL(UNIFORM(LP_FILTER_COLOR + c), of_color),
+                                   MUL(TEXEL(c), of_texel));
+         ok &= want && want == color[c];
+      }
+      for (unsigned i = 0; i < 2; i++) {
+         const unsigned want = expr(x, EXPR_INPUT, input * 4 + i, 0, 0, 0);
+         ok &= want && want == x->defs[texcoord->index][i];
+      }
+   }
+#undef ADD
+#undef MUL
+#undef UNIFORM
+#undef TEXEL
+
+   if (ok) {
+      fs->linear_tint = -1;
+      fs->linear_subset = -1;
+      fs->linear_mask = false;
+      fs->linear_filter = true;
+      set_copy_info(fs, input);
+   }
+   free_exprs(x);
+   return ok;
+}
+
+
+/*
  * Analyze the given NIR fragment shader and set its shader->kind field
  * to LP_FS_KIND_x.
  */
@@ -1287,7 +1367,8 @@ llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
    shader->is_handle_copy =
       match_texture_copy(shader->base.ir.nir, shader) ||
       match_texture_stretch(shader->base.ir.nir, shader) ||
-      match_texture_blur(shader->base.ir.nir, shader);
+      match_texture_blur(shader->base.ir.nir, shader) ||
+      match_texture_filter(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {
       shader->kind = LP_FS_KIND_LLVM_LINEAR;

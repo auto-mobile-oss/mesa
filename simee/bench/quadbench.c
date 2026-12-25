@@ -20,7 +20,8 @@
 // --stretch gives it the uniforms of Android's stretch effect instead, pulled in y only as a list is, and
 // --stretch-both pulls x from its start and y from its end; --blur gives it those of blur.frag and
 // mix.frag, with hash noise in the second texture (binding 2), and --blur-full mixes all of the first,
-// --blur-none all of the second.
+// --blur-none all of the second. --filter gives it the uniforms of filter.frag for an icon in one color,
+// --filter-all uses all of its factors.
 // --query draws the render pass QUERY_PASSES times in a frame, inside one occlusion query, with a
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
@@ -143,12 +144,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full | --blur-none] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full | --blur-none | --filter | --filter-all] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, blur = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, blur = 0, filter = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
     int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
@@ -161,6 +162,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--blur")) push = blur = 1;
         else if (!strcmp(argv[i], "--blur-full")) push = 1, blur = 2;
         else if (!strcmp(argv[i], "--blur-none")) push = 1, blur = 3;
+        else if (!strcmp(argv[i], "--filter")) push = filter = 1;
+        else if (!strcmp(argv[i], "--filter-all")) push = 1, filter = 2;
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
@@ -270,6 +273,13 @@ int main(int argc, char** argv) {
                 r = (r ^ (r >> 15)) * 0x2c1b3c6du;
                 r ^= r >> 13;
                 ((uint8_t*)pixels)[(size_t)y * src_width + x] = r & 1 ? h & 0xff : r & 2 ? 0xff : 0;
+                continue;
+            }
+            if (filter) {  // blocks that are clear or have every alpha, as an icon
+                uint32_t r = (x / 32) * 0x9e3779b1u ^ (y / 24) * 0x85ebca77u;
+                r = (r ^ (r >> 15)) * 0x2c1b3c6du;
+                r ^= r >> 13;
+                pixels[(size_t)y * src_width + x] = r & 1 ? h : 0;
                 continue;
             }
             pixels[(size_t)y * src_width + x] =
@@ -395,8 +405,12 @@ int main(int argc, char** argv) {
     // blur.frag and mix.frag name these.
     const float BLUR[32] = {[4] = 0.9f, [9] = 1.1f, [12] = 0.02f, [13] = -0.03f, [14] = 1, [16] = 0.0031f,
                             [28] = blur == 3 ? 0 : blur == 2 ? 1 : 0.35f};
-    const void* push_data = blur ? BLUR : stretch ? STRETCH : PUSH;
-    const uint32_t push_size = blur ? sizeof BLUR : stretch ? sizeof STRETCH : sizeof PUSH;
+    // filter.frag names these: the color, and the factors. All of them together go past 1.
+    const float FILTER[24] = {[4] = 0.3f, [5] = 0.45f, [6] = 0.1f, [7] = 0.8f, [20] = filter == 2 ? 0.9f : 0,
+                              [21] = filter == 2 ? 0.8f : 0, [22] = filter == 2 ? 0.4f : 1,
+                              [23] = filter == 2 ? -0.3f : 0};
+    const void* push_data = filter ? FILTER : blur ? BLUR : stretch ? STRETCH : PUSH;
+    const uint32_t push_size = filter ? sizeof FILTER : blur ? sizeof BLUR : stretch ? sizeof STRETCH : sizeof PUSH;
     const VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size};
     VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                        .pSetLayouts = &dsl, .pushConstantRangeCount = push ? 1 : 0,
