@@ -144,6 +144,7 @@ steady() {
 for b in base new new-nolinear; do
   steady "$b" image-bgra image --instances 150 --bgra
   steady "$b" mask-bgra mask --instances 150 --mask --bgra
+  steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
   steady "$b" stretch-both stretch --instances 150 --stretch-both
   steady "$b" stretch-bgra stretch --instances 150 --stretch --bgra
   steady "$b" clamp image
@@ -158,7 +159,6 @@ for b in base new new-nolinear; do
   steady "$b" mix-none mix --instances 150 --blur-none
 done
 for b in new new-nolinear; do
-  steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
   # glyph-texel and glyph-red read an RGBA8 texture.
   steady "$b" glyph-texel glyph-texel --instances 4000 --nearest
   steady "$b" glyph-plain glyph-plain --instances 4000 --mask --nearest
