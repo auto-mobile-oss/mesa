@@ -1187,6 +1187,24 @@ fetch_tint_mask(struct lp_linear_elem *elem)
 }
 
 
+/* If elem is that sampler and only hands out one row of the texture after the
+ * other, return the first one and how far apart they are, or else NULL.
+ */
+const uint8_t *
+lp_linear_get_rows(const struct lp_linear_elem *elem,
+                   const struct lp_linear_sampler *samp, unsigned *stride)
+{
+   if (elem != &samp->base || elem->fetch != fetch_memcpy_bgra ||
+       samp->dtdy != FIXED16_ONE)
+      return NULL;
+
+   *stride = samp->texture->row_stride[0];
+   return (const uint8_t *)samp->texture->base +
+          (size_t)(samp->t >> FIXED16_SHIFT) * *stride +
+          (size_t)(samp->s >> FIXED16_SHIFT) * 4;
+}
+
+
 /* Returns false if the color is not in 0..1. */
 bool
 lp_linear_init_tint(struct lp_linear_tint *tint,

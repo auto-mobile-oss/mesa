@@ -40,6 +40,7 @@
 #include "lp_state_fs.h"
 #include "lp_linear_priv.h"
 #include "lp_stretch.h"
+#include "lp_stream.h"
 
 
 #if UTIL_SSE2_INTRINSICS
@@ -305,6 +306,21 @@ lp_fs_linear_run(const struct lp_rast_state *state,
             goto fail;
          }
          jit.tex[0] = &tint.base;
+      }
+   }
+
+   /* A 1:1 copy that replaces what is there? */
+   if (handles && variant->opaque && !key->alpha.enabled &&
+       key->blend.rt[0].colormask == 0xf &&
+       (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+        key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM)) {
+      uint8_t *dst = color + x * 4 + y * stride;
+      unsigned src_stride;
+      const uint8_t *src = lp_linear_get_rows(jit.tex[0], &samp[0],
+                                              &src_stride);
+      if (src) {
+         lp_stream_copy(dst, stride, src, src_stride, width * 4, height);
+         return true;
       }
    }
 
