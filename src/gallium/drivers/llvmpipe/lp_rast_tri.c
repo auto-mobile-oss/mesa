@@ -70,6 +70,11 @@ block_full_16(struct lp_rasterizer_task *task,
       return;
    }
 
+   /* Tiles at the edge of the framebuffer have whole blocks past it. */
+   if (x + 16 <= task->x + task->width && y + 16 <= task->y + task->height &&
+       lp_rast_try_linear(task, &tri->inputs, x, y, 16, 16))
+      return;
+
    for (unsigned iy = 0; iy < 16; iy += 4)
       for (unsigned ix = 0; ix < 16; ix += 4)
          block_full_4(task, tri, x + ix, y + iy);

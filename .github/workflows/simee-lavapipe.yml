@@ -115,9 +115,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
-      BASE_TAG: lavapipe-26.2.8-2
-      # Where that release is; this repository has none yet.
-      BASE_REPO: auto-mobile-oss/gfxstream
+      BASE_TAG: lavapipe-26.2.8-4
+      BASE_REPO: auto-mobile-oss/mesa
       CTS_TAG: vulkan-cts-1.4.7.2
     steps:
       - name: Checkout
