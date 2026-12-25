@@ -450,7 +450,10 @@ update_min_samples(struct rendering_state *state)
    }
    if (state->force_min_sample)
       state->min_samples = state->rast_samples;
-   if (state->rast_samples != state->framebuffer.samples) {
+   /* Before the first pipeline there is no rasterization sample count: keep
+    * the attachments' one, as another framebuffer would flush a clear.
+    */
+   if (state->rast_samples && state->rast_samples != state->framebuffer.samples) {
       state->framebuffer.samples = state->rast_samples;
       emit_fb_state(state);
    }
@@ -2028,6 +2031,24 @@ handle_begin_rendering(struct vk_cmd_queue_entry *cmd,
    } else {
       state->ds_imgv = NULL;
       memset(&state->framebuffer.zsbuf, 0, sizeof(state->framebuffer.zsbuf));
+   }
+
+   /* Take the attachments' sample count now.  If the first draw's pipeline is
+    * what sets it, that draw binds another framebuffer: the clear below is
+    * flushed as a scene of its own, and every tile is filled before anything
+    * is drawn, also where an opaque draw covers it.
+    */
+   unsigned samples = 0;
+   for (unsigned i = 0; i < state->framebuffer.nr_cbufs && !samples; i++) {
+      if (state->framebuffer.cbufs[i].texture)
+         samples = MAX2(state->framebuffer.cbufs[i].texture->nr_samples, 1);
+   }
+   if (!samples && state->framebuffer.zsbuf.texture)
+      samples = MAX2(state->framebuffer.zsbuf.texture->nr_samples, 1);
+   if (samples && samples != state->framebuffer.samples) {
+      state->framebuffer.samples = samples;
+      /* so that the next draw compares it with its pipeline's */
+      state->min_samples_dirty = true;
    }
 
    state->pctx->set_framebuffer_state(state->pctx,

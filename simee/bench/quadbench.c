@@ -10,7 +10,7 @@
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
 //             [--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push]
-//             [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]]
+//             [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
@@ -23,6 +23,7 @@
 // return any non-zero count; llvmpipe always counts. Exit 3 when they differ.
 // --query-inside draws one render pass and begins and ends the query inside it.
 // --instances draws each quad N times (default 1), for a vertex shader that places them by instance.
+// --keep begins the render pass without a clear (LOAD_OP_DONT_CARE), to time what the clear costs.
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -138,12 +139,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
     int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
@@ -154,6 +155,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--query")) query = 1;
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
+        else if (!strcmp(argv[i], "--keep")) keep = 1;
         else if (!strcmp(argv[i], "--mask")) mask = 1;
         else if (!strcmp(argv[i], "--nearest")) nearest = 1;
         else if (!strcmp(argv[i], "--strip")) strip = 1, indexed = 0;
@@ -346,7 +348,8 @@ int main(int argc, char** argv) {
     }
 
     VkAttachmentDescription att = {.format = target_format, .samples = VK_SAMPLE_COUNT_1_BIT,
-                                   .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                                   .loadOp = keep ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                    .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,

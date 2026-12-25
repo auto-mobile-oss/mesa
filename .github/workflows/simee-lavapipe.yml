@@ -115,7 +115,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
-      BASE_TAG: lavapipe-26.2.8-4
+      BASE_TAG: lavapipe-26.2.8-5
       BASE_REPO: auto-mobile-oss/mesa
       CTS_TAG: vulkan-cts-1.4.7.2
     steps:
