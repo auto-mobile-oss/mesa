@@ -99,6 +99,14 @@ void
 lp_profile(LLVMValueRef func, const void *code);
 
 
+/* Trial only: a log of the generated code, in the file $SIMEE_JITLOG.<pid>. NULL when it isn't set. */
+FILE *
+lp_jitlog_begin(void);
+
+void
+lp_jitlog_end(FILE *f);
+
+
 LLVMMetadataRef
 lp_bld_debug_info_type(struct gallivm_state *gallivm, LLVMTypeRef type);
 

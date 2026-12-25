@@ -37,6 +37,11 @@
 
 
 #include "lp_setup_context.h"
+#include "lp_setup.h"
+#include "lp_state_fs.h"
+#include "lp_state_setup.h"
+#include "gallivm/lp_bld_debug.h"
+#include "util/format/u_format.h"
 #include "lp_context.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
@@ -148,6 +153,41 @@ get_vert(const void *vertex_buffer, int index, int stride)
 }
 
 
+/* Trial only: how each shader's primitives reach setup, with a few examples. */
+static void
+log_prims(struct lp_setup_context *setup, const char *kind, unsigned k, unsigned nr,
+          unsigned n, const float (*const v[])[4])
+{
+   static unsigned counts[4096][8];
+   const struct lp_fragment_shader_variant *variant = setup->fs.current.variant;
+   const struct lp_setup_variant_key *key = &setup->setup.variant->key;
+   if (!variant || variant->shader->no >= 4096)
+      return;
+   const unsigned c = ++counts[variant->shader->no][k];
+   if (c & (c - 1))
+      return;
+   FILE *f = lp_jitlog_begin();
+   if (!f)
+      return;
+   const struct pipe_framebuffer_state *fb = &llvmpipe_context(setup->pipe)->framebuffer;
+   fprintf(f, "P fs%u %s count=%u nr=%u permit=%d cull=%u zs=%d fb=%ux%u cbuf=%s target=%d prim=%d",
+           variant->shader->no, kind, c, nr, setup->permit_linear_rasterizer, setup->cullmode,
+           fb->zsbuf.texture != NULL, fb->width, fb->height,
+           fb->nr_cbufs ? util_format_short_name(fb->cbufs[0].format) : "none",
+           fb->nr_cbufs && fb->cbufs[0].texture ? (int)fb->cbufs[0].texture->target : -1, setup->prim);
+   for (unsigned i = 0; c <= 64 && i < n; i++) {
+      fprintf(f, " | %.9g,%.9g,%.9g,%.9g", v[i][0][0], v[i][0][1], v[i][0][2], v[i][0][3]);
+      for (unsigned j = 0; j < key->num_inputs; j++) {
+         const float *a = v[i][key->inputs[j].src_index];
+         fprintf(f, " i%u/%d:%.9g,%.9g,%.9g,%.9g", key->inputs[j].src_index, key->inputs[j].interp,
+                 a[0], a[1], a[2], a[3]);
+      }
+   }
+   fprintf(f, "\n");
+   lp_jitlog_end(f);
+}
+
+
 static inline void
 rect(struct lp_setup_context *setup,
      const float (*v0)[4],
@@ -157,8 +197,11 @@ rect(struct lp_setup_context *setup,
      const float (*v4)[4],
      const float (*v5)[4])
 {
-   if (!setup->permit_linear_rasterizer ||
-       !setup->rect(setup, v0, v1, v2, v3, v4, v5)) {
+   const float (*const lv[6])[4] = { v0, v1, v2, v3, v4, v5 };
+   const bool done = setup->permit_linear_rasterizer &&
+                     setup->rect(setup, v0, v1, v2, v3, v4, v5);
+   log_prims(setup, done ? "rect" : "norect", done ? 0 : 1, 6, 6, lv);
+   if (!done) {
       setup->triangle(setup, v0, v1, v2);
       setup->triangle(setup, v3, v4, v5);
    }
@@ -227,6 +270,7 @@ flat_rect(struct lp_setup_context *setup, const float (*const v[6])[4])
        can_pair(setup, v)) {
       rect(setup, v[0], v[1], v[2], v[3], v[4], v[5]);
    } else {
+      log_prims(setup, "nopair", 2, 6, 6, v);
       setup->triangle(setup, v[0], v[1], v[2]);
       setup->triangle(setup, v[3], v[4], v[5]);
    }
@@ -252,6 +296,14 @@ lp_setup_draw_elements(struct vbuf_render *vbr, const uint16_t *indices, uint nr
 
    const bool uses_constant_interp =
       setup->setup.variant->key.uses_constant_interp;
+
+   if (nr >= 3 && (setup->prim > MESA_PRIM_TRIANGLES || (setup->prim == MESA_PRIM_TRIANGLES && nr % 6))) {
+      const float (*lv[6])[4];
+      const unsigned ln = MIN2(nr, 6);
+      for (unsigned li = 0; li < ln; li++)
+         lv[li] = get_vert(vertex_buffer, indices[li], stride);
+      log_prims(setup, "other", 3, nr, ln, (const float (*const *)[4])lv);
+   }
 
    switch (setup->prim) {
    case MESA_PRIM_POINTS:
@@ -472,6 +524,14 @@ lp_setup_draw_arrays(struct vbuf_render *vbr, uint start, uint nr)
 
    const bool uses_constant_interp =
       setup->setup.variant->key.uses_constant_interp;
+
+   if (nr >= 3 && (setup->prim > MESA_PRIM_TRIANGLES || (setup->prim == MESA_PRIM_TRIANGLES && nr % 6))) {
+      const float (*lv[6])[4];
+      const unsigned ln = MIN2(nr, 6);
+      for (unsigned li = 0; li < ln; li++)
+         lv[li] = get_vert(vertex_buffer, li, stride);
+      log_prims(setup, "other", 3, nr, ln, (const float (*const *)[4])lv);
+   }
 
    switch (setup->prim) {
    case MESA_PRIM_POINTS:
