@@ -26,6 +26,7 @@
  **************************************************************************/
 
 #include <limits.h>
+#include "util/u_atomic.h"
 #include "util/u_memory.h"
 #include "util/u_math.h"
 #include "util/u_rect.h"
@@ -168,6 +169,18 @@ lp_rast_clear_color(struct lp_rasterizer_task *task,
    for (unsigned s = 0; s < scene->cbufs[cbuf].nr_samples; s++) {
       void *map = (char *) scene->cbufs[cbuf].map
          + scene->cbufs[cbuf].sample_stride * s;
+      if (util_format_get_blocksize(format) == 4) {
+         for (unsigned layer = 0; layer < scene->cbufs[cbuf].layer_count;
+              layer++) {
+            lp_fill_rows((uint8_t *)map +
+                         (size_t)layer * scene->cbufs[cbuf].layer_stride +
+                         (size_t)task->y * scene->cbufs[cbuf].stride +
+                         (size_t)task->x * 4,
+                         scene->cbufs[cbuf].stride,
+                         task->width, task->height, uc.ui[0]);
+         }
+         continue;
+      }
       util_fill_box(map,
                     format,
                     scene->cbufs[cbuf].stride,
@@ -458,6 +471,10 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
        (inputs->core && lp_rast_is_core(inputs, x, y, 4, 4))) {
       if ((x % TILE_SIZE) < task->width && (y % TILE_SIZE) < task->height)
          lp_rast_solid_mask(task, inputs, x, y, mask[0]);
+      return;
+   }
+   if (inputs->core && inputs->edge) {
+      lp_rast_edge_mask(task, inputs, x, y, mask[0]);
       return;
    }
 
@@ -1161,10 +1178,8 @@ lp_rast_queue_scene(struct lp_rasterizer *rast,
       /* threaded rendering! */
       lp_scene_enqueue(rast->full_scenes, scene);
 
-      /* signal the threads that there's work to do */
-      for (unsigned i = 0; i < rast->num_threads; i++) {
-         util_semaphore_signal(&rast->tasks[i].work_ready);
-      }
+      /* signal the first thread that there's work to do: it wakes the others */
+      util_semaphore_signal(&rast->tasks[0].work_ready);
    }
 
    LP_DBG(DEBUG_SETUP, "%s done \n", __func__);
@@ -1178,10 +1193,61 @@ lp_rast_finish(struct lp_rasterizer *rast)
       /* nothing to do */
    } else {
       /* wait for work to complete */
-      for (unsigned i = 0; i < rast->num_threads; i++) {
-         util_semaphore_wait(&rast->tasks[i].work_done);
+      util_semaphore_wait(&rast->tasks[0].work_done);
+   }
+}
+
+
+/* How many threads can find a bin to work on? */
+static unsigned
+count_useful_threads(const struct lp_rasterizer *rast,
+                     struct lp_scene *scene)
+{
+   unsigned count = 0;
+
+   for (unsigned y = 0; y < scene->tiles_y; y++) {
+      for (unsigned x = 0; x < scene->tiles_x; x++) {
+         if (!is_empty_bin(lp_scene_get_bin(scene, x, y)) &&
+             ++count == rast->num_threads)
+            return count;
       }
    }
+   return MAX2(count, 1);
+}
+
+
+/*
+ * What thread 0 does with a scene: map it, wake as many other threads as it
+ * has work for, and wait until they are done with it.  So a thread sleeps
+ * at most once per scene.
+ */
+static void
+rasterize_next_scene(struct lp_rasterizer *rast)
+{
+   struct lp_scene *scene = lp_scene_dequeue(rast->full_scenes, true);
+
+   lp_rast_begin(rast, scene);
+
+   const unsigned num_threads = count_useful_threads(rast, scene);
+
+   /* The fence counts all threads.  Signal for the ones that sleep on, before
+    * this one does: the scene is gone when all have.
+    */
+   if (scene->fence) {
+      for (unsigned i = num_threads; i < rast->num_threads; i++)
+         lp_fence_signal(scene->fence);
+   }
+
+   p_atomic_set(&rast->num_helpers, num_threads - 1);
+   for (unsigned i = 1; i < num_threads; i++)
+      util_semaphore_signal(&rast->tasks[i].work_ready);
+
+   rasterize_scene(&rast->tasks[0], scene);
+
+   if (num_threads > 1)
+      util_semaphore_wait(&rast->helpers_done);
+
+   lp_rast_end(rast);
 }
 
 
@@ -1218,39 +1284,20 @@ thread_function(void *init_data)
       if (rast->exit_flag)
          break;
 
-      if (task->thread_index == 0) {
-         /* thread[0]:
-          *  - get next scene to rasterize
-          *  - map the framebuffer surfaces
-          */
-         lp_rast_begin(rast, lp_scene_dequeue(rast->full_scenes, true));
-      }
-
-      /* Wait for all threads to get here so that threads[1+] don't
-       * get a null rast->curr_scene pointer.
-       */
-      util_barrier_wait(&rast->barrier);
-
-      /* do work */
       if (debug)
          debug_printf("thread %d doing work\n", task->thread_index);
 
-      rasterize_scene(task, rast->curr_scene);
-
-      /* wait for all threads to finish with this scene */
-      util_barrier_wait(&rast->barrier);
-
-      /* XXX: shouldn't be necessary:
-       */
       if (task->thread_index == 0) {
-         lp_rast_end(rast);
+         rasterize_next_scene(rast);
+         util_semaphore_signal(&task->work_done);
+      } else {
+         rasterize_scene(task, rast->curr_scene);
+         if (p_atomic_dec_zero(&rast->num_helpers))
+            util_semaphore_signal(&rast->helpers_done);
       }
 
-      /* signal done with work */
       if (debug)
          debug_printf("thread %d done working\n", task->thread_index);
-
-      util_semaphore_signal(&task->work_done);
    }
 
 #ifdef _WIN32
@@ -1316,12 +1363,9 @@ lp_rast_create(unsigned num_threads)
 
    rast->no_rast = debug_get_bool_option("LP_NO_RAST", false);
 
-   create_rast_threads(rast);
+   util_semaphore_init(&rast->helpers_done, 0);
 
-   /* for synchronizing rasterization threads */
-   if (rast->num_threads > 0) {
-      util_barrier_init(&rast->barrier, rast->num_threads);
-   }
+   create_rast_threads(rast);
 
    memset(lp_dummy_tile, 0, sizeof lp_dummy_tile);
 
@@ -1388,10 +1432,7 @@ lp_rast_destroy(struct lp_rasterizer *rast)
 
    lp_fence_reference(&rast->last_fence, NULL);
 
-   /* for synchronizing rasterization threads */
-   if (rast->num_threads > 0) {
-      util_barrier_destroy(&rast->barrier);
-   }
+   util_semaphore_destroy(&rast->helpers_done);
 
    lp_scene_queue_destroy(rast->full_scenes);
 

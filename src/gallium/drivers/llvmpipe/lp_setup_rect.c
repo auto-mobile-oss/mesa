@@ -72,6 +72,7 @@ lp_setup_alloc_rectangle(struct lp_scene *scene, unsigned nr_inputs)
    rect->inputs.stride = input_array_sz;
    rect->inputs.solid = LP_SOLID_NO;
    rect->inputs.core = LP_SOLID_NO;
+   rect->inputs.edge = false;
 
    return rect;
 }

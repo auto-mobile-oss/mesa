@@ -112,6 +112,7 @@ lp_setup_alloc_triangle(struct lp_scene *scene,
    tri->inputs.stride = input_array_sz;
    tri->inputs.solid = LP_SOLID_NO;
    tri->inputs.core = LP_SOLID_NO;
+   tri->inputs.edge = false;
 
    {
       ASSERTED char *a = (char *)tri;
