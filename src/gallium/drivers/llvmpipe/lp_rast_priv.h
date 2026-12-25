@@ -234,6 +234,10 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
       lp_rast_solid_rect(task, inputs, x, y, 4, 4);
       return;
    }
+   if (inputs->core && inputs->edge) {
+      lp_rast_edge_mask(task, inputs, x, y, 0xffff);
+      return;
+   }
 
    const struct lp_scene *scene = task->scene;
    const struct lp_rast_state *state = task->state;

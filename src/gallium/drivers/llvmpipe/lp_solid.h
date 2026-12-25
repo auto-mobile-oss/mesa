@@ -47,6 +47,11 @@ lp_rast_solid_mask(struct lp_rasterizer_task *task,
                    const struct lp_rast_shader_inputs *inputs,
                    unsigned x, unsigned y, unsigned mask);
 
+void
+lp_rast_edge_mask(struct lp_rasterizer_task *task,
+                  const struct lp_rast_shader_inputs *inputs,
+                  unsigned x, unsigned y, unsigned mask);
+
 bool
 lp_rast_is_core(const struct lp_rast_shader_inputs *inputs,
                 unsigned x, unsigned y,

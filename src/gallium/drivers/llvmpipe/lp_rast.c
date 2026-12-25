@@ -472,6 +472,10 @@ lp_rast_shade_quads_mask_sample(struct lp_rasterizer_task *task,
          lp_rast_solid_mask(task, inputs, x, y, mask[0]);
       return;
    }
+   if (inputs->core && inputs->edge) {
+      lp_rast_edge_mask(task, inputs, x, y, mask[0]);
+      return;
+   }
 
    /* color buffer */
    uint8_t *color[PIPE_MAX_COLOR_BUFS];
