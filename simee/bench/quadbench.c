@@ -9,7 +9,7 @@
 // Exit 3 when off_pixels is not 0.
 //
 //   quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N]
-//             [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]
+//             [--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]
 //
 // --dump writes the last frame, width * height * 4 bytes in the target's channel order, to OUT.rgba,
 // to compare between drivers. --bgra makes the target B8G8R8A8_UNORM; the textures stay RGBA8.
@@ -20,6 +20,7 @@
 // barrier between them so that a driver that batches draws cannot join the passes. The JSON gains
 // samples and samples_want, every pixel of every quad. Vulkan allows a query that is not precise to
 // return any non-zero count; llvmpipe always counts. Exit 3 when they differ.
+// --instances draws each quad N times (default 1), for a vertex shader that places them by instance.
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -128,10 +129,10 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push] [--query] [--no-check] [--scaled]\n");
         return 2;
     }
-    uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20;
+    uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
     int scaled = 0, bgra = 0, fade = 0, push = 0, query = 0, check = 1;
     for (int i = 3; i < argc; i += 2) {
@@ -158,6 +159,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--layers")) layers = v;
         else if (!strcmp(argv[i], "--frames")) frames = v;
         else if (!strcmp(argv[i], "--warmup")) warmup = v;
+        else if (!strcmp(argv[i], "--instances")) instances = v;
         else {
             fprintf(stderr, "quadbench: unknown argument %s\n", argv[i]);
             return 2;
@@ -167,7 +169,7 @@ int main(int argc, char** argv) {
         layers = 1;
         check = 0;
     }
-    if (!width || !height || !layers || !frames) return 2;
+    if (!width || !height || !layers || !frames || !instances) return 2;
     // The layer's size: the target's, or SCALE times it for --scaled.
     const double SCALE = 0.73;
     const uint32_t src_width = scaled ? (uint32_t)(width * SCALE) : width;
@@ -433,10 +435,10 @@ int main(int argc, char** argv) {
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
         if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof PUSH, PUSH);
-        for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        for (uint32_t l = 0; l < layers; l++) vkCmdDrawIndexed(cb, 6, instances, 0, 0, 0);
         if (!scaled) {
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[1], 0, NULL);
-            vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+            vkCmdDrawIndexed(cb, 6, instances, 0, 0, 0);
         }
         vkCmdEndRenderPass(cb);
     }
