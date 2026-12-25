@@ -79,7 +79,7 @@ lp_stream_copy(uint8_t *restrict dst, unsigned dst_stride,
                const uint8_t *restrict src, unsigned src_stride,
                unsigned bytes, unsigned height)
 {
-   const bool stream = lp_stream_check(dst, dst_stride, bytes);
+   const bool stream = false;
    const unsigned ahead = 4;
 
    for (unsigned y = 0; y < height; y++) {
@@ -87,6 +87,8 @@ lp_stream_copy(uint8_t *restrict dst, unsigned dst_stride,
       if (y + ahead < height) {
          for (unsigned i = 0; i < bytes; i += 64)
             __builtin_prefetch(src + (size_t)ahead * src_stride + i);
+         for (unsigned i = 0; i < bytes; i += 64)
+            __builtin_prefetch(dst + (size_t)ahead * dst_stride + i, 1);
       }
 #endif
       lp_stream_copy_row(dst, src, bytes, stream);
