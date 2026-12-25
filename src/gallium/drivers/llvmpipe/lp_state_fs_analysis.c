@@ -658,6 +658,9 @@ match_texture_copy(nir_shader *nir, struct lp_fragment_shader *fs)
       fs->info.tex[0].coord[0].u.index = coord;
    }
 
+   /* This was the number of plain TEX, which leaves out one with a bias. */
+   fs->info.num_texs = 1;
+
    const unsigned coord = fs->info.tex[0].coord[0].u.index;
    fs->info.tex[0] = (struct lp_tgsi_texture_info) {
       .coord = { { .file = TGSI_FILE_INPUT, .swizzle = 0, .u.index = coord },
