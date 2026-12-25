@@ -42,6 +42,11 @@
 
 #if UTIL_SSE2_INTRINSICS
 
+#if DETECT_ARCH_X86_64 && defined(__GNUC__)
+#include <immintrin.h>
+#define EXACT_AVX2 1
+#endif
+
 #define FIXED16_SHIFT  16
 #define FIXED16_ONE    (1<<16)
 #define FIXED16_HALF   (1<<15)
@@ -573,12 +578,120 @@ exact_lerp_epi8(__m128i a, __m128i b, __m128i w_lo, __m128i w_hi)
 }
 
 
+#ifdef EXACT_AVX2
+#define TARGET_AVX2 __attribute__((target("avx2")))
+
+/* exact_lerp_epi16() on 16 x i16. */
+static ALWAYS_INLINE TARGET_AVX2 __m256i
+exact_lerp_epi16_avx2(__m256i w, __m256i a, __m256i b)
+{
+   __m256i res = _mm256_mullo_epi16(_mm256_sub_epi16(b, a), w);
+   const __m256i is_odd = _mm256_and_si256(_mm256_srli_epi16(res, 8),
+                                           _mm256_set1_epi16(1));
+
+   res = _mm256_add_epi16(res, _mm256_set1_epi16(0x7f));
+   res = _mm256_add_epi16(res, is_odd);
+   res = _mm256_srli_epi16(res, 8);
+   return _mm256_add_epi8(res, a);
+}
+
+
+/* exact_lerp_epi8() on 8 pixels.  Unpacks within each half, so w_lo is for
+ * pixels 0, 1, 4 and 5.
+ */
+static ALWAYS_INLINE TARGET_AVX2 __m256i
+exact_lerp_epi8_avx2(__m256i a, __m256i b, __m256i w_lo, __m256i w_hi)
+{
+   const __m256i zero = _mm256_setzero_si256();
+
+   return _mm256_packus_epi16(
+      exact_lerp_epi16_avx2(w_lo, _mm256_unpacklo_epi8(a, zero),
+                            _mm256_unpacklo_epi8(b, zero)),
+      exact_lerp_epi16_avx2(w_hi, _mm256_unpackhi_epi8(a, zero),
+                            _mm256_unpackhi_epi8(b, zero)));
+}
+
+
+/* A texel and its right neighbour at two columns, one in each half. */
+static ALWAYS_INLINE TARGET_AVX2 __m256i
+exact_pairs_avx2(const uint32_t *src, int32_t lo, int32_t hi)
+{
+   return _mm256_inserti128_si256(
+      _mm256_castsi128_si256(_mm_loadl_epi64((const __m128i *)&src[lo])),
+      _mm_loadl_epi64((const __m128i *)&src[hi]), 1);
+}
+
+
+/* The loops of exact_stretch_row() and exact_row(), for as many whole groups
+ * of 8 pixels as there are.  Return the number of pixels done.
+ */
+static TARGET_AVX2 int
+exact_stretch_avx2(uint32_t *restrict dst, const uint32_t *restrict src,
+                   const int32_t *column, const uint16_t *weight, int width)
+{
+   int i;
+
+   for (i = 0; i + 8 <= width; i += 8) {
+      const __m256i p0 = exact_pairs_avx2(src, column[i + 0], column[i + 4]);
+      const __m256i p1 = exact_pairs_avx2(src, column[i + 1], column[i + 5]);
+      const __m256i p2 = exact_pairs_avx2(src, column[i + 2], column[i + 6]);
+      const __m256i p3 = exact_pairs_avx2(src, column[i + 3], column[i + 7]);
+      const __m256i p01 = _mm256_unpacklo_epi32(p0, p1);
+      const __m256i p23 = _mm256_unpacklo_epi32(p2, p3);
+      const __m256i w0 =
+         _mm256_loadu_si256((const __m256i *)&weight[i * 4]);
+      const __m256i w1 =
+         _mm256_loadu_si256((const __m256i *)&weight[i * 4 + 16]);
+
+      _mm256_storeu_si256((__m256i *)&dst[i],
+                          exact_lerp_epi8_avx2(
+                             _mm256_unpacklo_epi64(p01, p23),
+                             _mm256_unpackhi_epi64(p01, p23),
+                             _mm256_permute2x128_si256(w0, w1, 0x20),
+                             _mm256_permute2x128_si256(w0, w1, 0x31)));
+   }
+   return i;
+}
+
+
+static TARGET_AVX2 int
+exact_blend_avx2(uint32_t *restrict dst, const uint32_t *src0,
+                 const uint32_t *src1, int weight, int width,
+                 bool swap_rb, bool set_alpha)
+{
+   const __m256i w = _mm256_set1_epi16(weight);
+   const __m256i alpha = _mm256_set1_epi32(set_alpha ? 0xff000000 : 0);
+   const __m256i order = swap_rb ?
+      _mm256_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+                       2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15) :
+      _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+   int i;
+
+   for (i = 0; i + 8 <= width; i += 8) {
+      const __m256i a = _mm256_loadu_si256((const __m256i *)&src0[i]);
+      const __m256i b = _mm256_loadu_si256((const __m256i *)&src1[i]);
+      const __m256i texels =
+         _mm256_shuffle_epi8(exact_lerp_epi8_avx2(a, b, w, w), order);
+      _mm256_storeu_si256((__m256i *)&dst[i],
+                          _mm256_or_si256(texels, alpha));
+   }
+   return i;
+}
+#endif
+
+
 /* Horizontally filtered texture row y, from the cache or replacing the
- * cached row that is not "keep".
+ * cached row that is not "keep".  Not always aligned.
  */
 static inline const uint32_t *
 exact_stretch_row(struct lp_linear_sampler *samp, int y, int keep)
 {
+   if (samp->exact.first_column >= 0)
+      return (const uint32_t *)((const uint8_t *)samp->texture->base +
+                                (size_t)y * samp->texture->row_stride[0]) +
+             samp->exact.first_column;
+
    if (y == samp->stretched_row_y[0])
       return samp->stretched_row[0];
    if (y == samp->stretched_row_y[1])
@@ -592,8 +705,14 @@ exact_stretch_row(struct lp_linear_sampler *samp, int y, int keep)
    const int width = samp->width;
    const int slot = samp->stretched_row_y[0] == keep ? 1 : 0;
    uint32_t * restrict dst = samp->stretched_row[slot];
+   int i = 0;
 
-   for (int i = 0; i < width; i += 4) {
+#ifdef EXACT_AVX2
+   if (samp->exact.avx2)
+      i = exact_stretch_avx2(dst, src, column, weight, width);
+#endif
+
+   for (; i < width; i += 4) {
       const __m128i p0 = _mm_loadl_epi64((const __m128i *)&src[column[i + 0]]);
       const __m128i p1 = _mm_loadl_epi64((const __m128i *)&src[column[i + 1]]);
       const __m128i p2 = _mm_loadl_epi64((const __m128i *)&src[column[i + 2]]);
@@ -634,7 +753,8 @@ exact_row(struct lp_linear_sampler *samp, bool swap_rb, bool set_alpha)
    const bool one_row = (t & 0xff) == 0 || y0 == y1;
    const uint32_t *src0 = exact_stretch_row(samp, y0, y1);
 
-   if (one_row && !swap_rb && !set_alpha)
+   /* Rows of the cache are aligned, as the caller needs. */
+   if (one_row && !swap_rb && !set_alpha && samp->exact.first_column < 0)
       return src0;
 
    const uint32_t *src1 = one_row ? NULL : exact_stretch_row(samp, y1, y0);
@@ -642,16 +762,24 @@ exact_row(struct lp_linear_sampler *samp, bool swap_rb, bool set_alpha)
    uint32_t * restrict row = samp->row;
 
    if (src1) {
-      for (int i = 0; i < width; i += 4) {
-         const __m128i a = _mm_load_si128((const __m128i *)&src0[i]);
-         const __m128i b = _mm_load_si128((const __m128i *)&src1[i]);
+      int i = 0;
+
+#ifdef EXACT_AVX2
+      if (samp->exact.avx2)
+         i = exact_blend_avx2(row, src0, src1, t & 0xff, width,
+                              swap_rb, set_alpha);
+#endif
+
+      for (; i < width; i += 4) {
+         const __m128i a = _mm_loadu_si128((const __m128i *)&src0[i]);
+         const __m128i b = _mm_loadu_si128((const __m128i *)&src1[i]);
          _mm_store_si128((__m128i *)&row[i],
                          exact_output(exact_lerp_epi8(a, b, w, w),
                                       swap_rb, set_alpha));
       }
    } else {
       for (int i = 0; i < width; i += 4) {
-         const __m128i a = _mm_load_si128((const __m128i *)&src0[i]);
+         const __m128i a = _mm_loadu_si128((const __m128i *)&src0[i]);
          _mm_store_si128((__m128i *)&row[i],
                          exact_output(a, swap_rb, set_alpha));
       }
@@ -790,6 +918,8 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
     * clamping moves the pair and puts all the weight on one of them.
     */
    const __m128i last = _mm_set1_epi32(samp->texture->width - 2);
+   __m128i whole = _mm_set1_epi32(-1);
+   __m128i next = _mm_setzero_si128();
 
    for (int i = 0; i < samp->width; i += 4) {
       const __m128i x4 = _mm_add_epi32(_mm_set1_epi32(samp->exact.x + i),
@@ -807,6 +937,20 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
                             _mm_and_si128(above, last));
       w = _mm_or_si128(_mm_andnot_si128(outside, w),
                        _mm_and_si128(above, _mm_set1_epi32(256)));
+
+      /* Is each one texel, with no weight on another, and the one after the
+       * pixel before it?
+       */
+      const __m128i texel = _mm_add_epi32(column, _mm_srli_epi32(w, 8));
+      if (i == 0)
+         next = _mm_add_epi32(_mm_shuffle_epi32(texel, 0),
+                              _mm_setr_epi32(0, 1, 2, 3));
+      whole = _mm_and_si128(whole, _mm_cmpeq_epi32(texel, next));
+      whole = _mm_and_si128(whole,
+                            _mm_cmpeq_epi32(_mm_and_si128(w, _mm_set1_epi32(0xff)),
+                                            _mm_setzero_si128()));
+      next = _mm_add_epi32(next, _mm_set1_epi32(4));
+
       w = _mm_or_si128(w, _mm_slli_epi32(w, 16));
 
       _mm_store_si128((__m128i *)&samp->exact.column[i], column);
@@ -822,6 +966,9 @@ init_exact(struct lp_linear_sampler *samp, const struct lp_linear_coord *s,
                    format == PIPE_FORMAT_R8G8B8X8_UNORM;
    samp->exact.swap_rb = bgr == rgba_order;
    samp->exact.set_alpha = x8;
+   samp->exact.avx2 = util_get_cpu_caps()->has_avx2;
+   samp->exact.first_column = _mm_movemask_epi8(whole) == 0xffff ?
+      samp->exact.column[0] + (samp->exact.weight[0] >> 8) : -1;
    samp->stretched_row_y[0] = -1;
    samp->stretched_row_y[1] = -1;
    samp->base.fetch = format == PIPE_FORMAT_R8_UNORM ? fetch_exact_mask :

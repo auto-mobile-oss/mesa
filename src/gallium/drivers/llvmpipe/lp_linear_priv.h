@@ -58,6 +58,12 @@ struct lp_linear_sampler {
       struct lp_linear_coord t;
       int x, y;                 /* framebuffer position of the next row */
       bool swap_rb, set_alpha;
+      bool avx2;
+
+      /** The texel column of the first pixel when every pixel is the next
+       * whole texel of the row, or -1.
+       */
+      int first_column;
 
       /** Per row, t in 1/256 texel, instead of what .t gives at .y. */
       const int32_t *rows;
