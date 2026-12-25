@@ -128,8 +128,28 @@ for b in base new; do
     echo "$b, $shader, untimed: $line"
   done
 done
+# Timed over a few frames, so the summary can tell that the last one, which is compared, took the fast path.
+: >"$out/steady.jsonl"
+steady() {
+  local b=$1 shader=$2 spv=$3
+  shift 3
+  quadbench "$b" "$shader" "$out/$spv.spv" --width 1000 --height 1000 --scaled --frames 20 --warmup 2 "$@" \
+    --dump "$out/$shader-$b.rgba"
+  echo "${line%\}}, \"build\": \"$b\", \"shader\": \"$shader\"}" | tee -a "$out/steady.jsonl"
+}
 for b in new new-nolinear; do
-  for shader in solid-bgra round-bgra image-bgra; do
+  steady "$b" image-bgra image --instances 150 --bgra
+  steady "$b" mask-bgra mask --instances 150 --mask --bgra
+  steady "$b" stretch-both stretch --instances 150 --stretch-both
+  steady "$b" stretch-bgra stretch --instances 150 --stretch --bgra
+  steady "$b" clamp image
+  steady "$b" glyph-bgra glyph --instances 4000 --mask --nearest --bgra
+  # glyph-texel and glyph-red read an RGBA8 texture.
+  steady "$b" glyph-texel glyph-texel --instances 4000 --nearest
+  steady "$b" glyph-plain glyph-plain --instances 4000 --mask --nearest
+  steady "$b" glyph-swizzle glyph-swizzle --instances 4000 --mask --nearest
+  steady "$b" glyph-red glyph --instances 4000 --nearest
+  for shader in solid-bgra round-bgra; do
     quadbench "$b" "$shader" "$out/${shader%-bgra}.spv" --width 1000 --height 1000 --scaled --instances 150 \
       --frames 1 --warmup 0 --bgra --dump "$out/$shader-$b.rgba"
     echo "$b, $shader, untimed: $line"
@@ -138,28 +158,6 @@ for b in new new-nolinear; do
   quadbench "$b" round-cut "$out/round.spv" --width 997 --height 990 --scaled --instances 150 \
     --frames 1 --warmup 0 --dump "$out/round-cut-$b.rgba"
   echo "$b, round-cut, untimed: $line"
-  quadbench "$b" glyph-bgra "$out/glyph.spv" --width 1000 --height 1000 --scaled --mask --nearest --instances 4000 \
-    --frames 1 --warmup 0 --bgra --dump "$out/glyph-bgra-$b.rgba"
-  echo "$b, glyph-bgra, untimed: $line"
-  for shader in glyph-texel glyph-plain glyph-swizzle glyph-red; do
-    # glyph-texel and glyph-red read an RGBA8 texture.
-    args=("$out/$shader.spv" --width 1000 --height 1000 --scaled --nearest --instances 4000 --frames 1 --warmup 0)
-    [[ $shader != glyph-red ]] || args[0]=$out/glyph.spv
-    [[ $shader == glyph-texel || $shader == glyph-red ]] || args+=(--mask)
-    quadbench "$b" "$shader" "${args[@]}" --dump "$out/$shader-$b.rgba"
-    echo "$b, $shader, untimed: $line"
-  done
-  quadbench "$b" mask-bgra "$out/mask.spv" --width 1000 --height 1000 --scaled --mask --instances 150 \
-    --frames 1 --warmup 0 --bgra --dump "$out/mask-bgra-$b.rgba"
-  echo "$b, mask-bgra, untimed: $line"
-  for shader in stretch-both stretch-bgra; do
-    args=("$out/stretch.spv" --width 1000 --height 1000 --scaled --instances 150 --frames 1 --warmup 0)
-    if [[ $shader == *-both ]]; then args+=(--stretch-both); else args+=(--stretch --bgra); fi
-    quadbench "$b" "$shader" "${args[@]}" --dump "$out/$shader-$b.rgba"
-    echo "$b, $shader, untimed: $line"
-  done
-  quadbench "$b" clamp "$out/image.spv" --width 1000 --height 1000 --scaled --frames 1 --warmup 0 --dump "$out/clamp-$b.rgba"
-  echo "$b, clamp, untimed: $line"
   for shader in push16 push16-bgra push3 push3-bgra; do
     args=("$out/${shader%-bgra}.spv" --frames 1 --warmup 0 --push --no-check --dump "$out/$shader-$b.rgba")
     [[ $shader != *-bgra ]] || args+=(--bgra)
@@ -320,6 +318,16 @@ for shader in sorted({s for s, _ in shapes}):
     slow |= not ok
     lines.append(f"{'' if ok else 'FAIL: '}The {shader} frame {'takes' if ok else 'does not take'} the fast path: "
                  f"new is {ratio:.2f} x new-norect, allowed {limit:.2f}.")
+steady = {(r["shader"], r["build"]): r["ms_p50"] for r in map(json.loads, open(f"{sys.argv[3]}/steady.jsonl"))}
+for shader in sorted({s for s, _ in steady}):
+    ratio = steady[shader, "new"] / steady[shader, "new-nolinear"]
+    if shader.startswith("glyph"):  # too close to 1 to judge over so few frames
+        lines.append(f"The {shader} frame: new is {ratio:.2f} x new-nolinear.")
+        continue
+    ok = ratio <= 0.7
+    slow |= not ok
+    lines.append(f"{'' if ok else 'FAIL: '}The {shader} frame {'takes' if ok else 'does not take'} the fast path: "
+                 f"new is {ratio:.2f} x new-nolinear, allowed 0.70.")
 # A clear that opaque draws cover must cost next to nothing: it is dropped with the tile's other commands,
 # unless something flushes it first.
 clears = {}
