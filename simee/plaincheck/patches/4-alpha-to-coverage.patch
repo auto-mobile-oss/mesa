@@ -1,0 +1,13 @@
+diff --git a/src/gallium/drivers/llvmpipe/lp_state_fs.c b/src/gallium/drivers/llvmpipe/lp_state_fs.c
+index 77ed6580fc241..7c8478766ecca 100644
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs.c
+@@ -4008,6 +4008,8 @@ generate_variant(struct llvmpipe_context *lp,
+     * the linear path.
+     */
+    const bool linear_pipeline =
++         !key->blend.alpha_to_coverage &&
++         !key->blend.alpha_to_one &&
+          !key->stencil[0].enabled &&
+          !key->depth.enabled &&
+          !key->depth.depth_bounds_test &&

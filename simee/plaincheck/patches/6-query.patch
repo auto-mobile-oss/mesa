@@ -1,0 +1,12 @@
+diff --git a/src/gallium/drivers/llvmpipe/lp_rast.c b/src/gallium/drivers/llvmpipe/lp_rast.c
+index c9f7916aab055..4548ff8fd3aa4 100644
+--- a/src/gallium/drivers/llvmpipe/lp_rast.c
++++ b/src/gallium/drivers/llvmpipe/lp_rast.c
+@@ -1009,6 +1009,7 @@ rasterize_bin(struct lp_rasterizer_task *task,
+    } else if (info.type & LP_RAST_FLAGS_BLIT) {
+       blit_rasterize_bin(task, bin);
+    } else if (task->scene->permit_linear_rasterizer &&
++            !task->scene->num_active_queries &&
+             !(LP_PERF & PERF_NO_RAST_LINEAR) &&
+             (info.type & LP_RAST_FLAGS_RECT)) {
+       lp_linear_rasterize_bin(task, bin);

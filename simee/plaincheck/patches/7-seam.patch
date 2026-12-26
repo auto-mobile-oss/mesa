@@ -1,0 +1,27 @@
+diff --git a/src/gallium/drivers/llvmpipe/lp_setup_rect.c b/src/gallium/drivers/llvmpipe/lp_setup_rect.c
+index a792c2f5039cf..b3d2e5de0adfb 100644
+--- a/src/gallium/drivers/llvmpipe/lp_setup_rect.c
++++ b/src/gallium/drivers/llvmpipe/lp_setup_rect.c
+@@ -694,6 +694,22 @@ do_rect_ccw(struct lp_setup_context *setup,
+       const struct lp_setup_variant_key *key = &setup->setup.variant->key;
+       const unsigned n = key->num_inputs;
+ 
++      const float (*const tri0[3])[4] = { v0, v1, v2 };
++      const float (*const tri1[3])[4] = { v3, v4, v5 };
++      for (unsigned a = 0; a < 3; a++) {
++         for (unsigned b = 0; b < 3; b++) {
++            if (!SAME_POS(tri0[a], tri1[b]))
++               continue;
++            for (unsigned i = 0; i < n; i++) {
++               const unsigned k = key->inputs[i].src_index;
++               u_foreach_bit(j, key->inputs[i].usage_mask) {
++                  if (tri0[a][k][j] != tri1[b][k][j])
++                     return false;
++               }
++            }
++         }
++      }
++
+       /* Check that the other attributes are coplanar */
+       for (unsigned i = 0; i < n; i++) {
+          for (unsigned j = 0; j < 4; j++) {

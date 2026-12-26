@@ -1,0 +1,84 @@
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c b/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
+index a742773e221e2..62ad416f72a5c 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
+@@ -231,7 +231,7 @@ emit_store_reg(struct lp_build_nir_aos_context *bld,
+ static void
+ emit_load_ubo(struct lp_build_nir_aos_context *bld,
+               unsigned nc,
+-              LLVMValueRef offset,
++              unsigned offset,
+               LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
+ {
+    LLVMBuilderRef builder = bld->base.gallivm->builder;
+@@ -240,10 +240,7 @@ emit_load_ubo(struct lp_build_nir_aos_context *bld,
+    LLVMValueRef res;
+ 
+    res = bld->base.undef;
+-   offset = LLVMBuildExtractElement(builder, offset,
+-                                    lp_build_const_int32(gallivm, 0), "");
+-   assert(LLVMIsConstant(offset));
+-   unsigned offset_val = LLVMConstIntGetZExtValue(offset) >> 2;
++   unsigned offset_val = offset >> 2;
+    for (unsigned chan = 0; chan < nc; ++chan) {
+       LLVMValueRef this_offset = lp_build_const_int32(gallivm,
+                                                       offset_val + chan);
+@@ -263,13 +260,9 @@ emit_load_ubo(struct lp_build_nir_aos_context *bld,
+    if (type.length > 4) {
+       LLVMValueRef shuffles[LP_MAX_VECTOR_LENGTH];
+ 
+-      for (unsigned chan = 0; chan < nc; ++chan) {
+-         shuffles[chan] =
+-            lp_build_const_int32(bld->base.gallivm, chan);
+-      }
+-
+-      for (unsigned i = nc; i < type.length; ++i) {
+-         shuffles[i] = shuffles[i % nc];
++      for (unsigned i = 0; i < type.length; ++i) {
++         shuffles[i] =
++            lp_build_const_int32(bld->base.gallivm, nc == 1 ? 0 : i % 4);
+       }
+ 
+       res = LLVMBuildShuffleVector(builder, res, bld->base.undef,
+@@ -654,8 +647,8 @@ visit_load_ubo(struct lp_build_nir_aos_context *bld,
+                nir_intrinsic_instr *instr,
+                LLVMValueRef result[NIR_MAX_VEC_COMPONENTS])
+ {
+-   LLVMValueRef offset = get_src(bld, instr->src[1]);
+-   emit_load_ubo(bld, instr->def.num_components, offset, result);
++   emit_load_ubo(bld, instr->def.num_components,
++                 nir_src_as_uint(instr->src[1]), result);
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/llvmpipe/lp_linear.c b/src/gallium/drivers/llvmpipe/lp_linear.c
+index 43497ca9583b2..5a08b6bc51d82 100644
+--- a/src/gallium/drivers/llvmpipe/lp_linear.c
++++ b/src/gallium/drivers/llvmpipe/lp_linear.c
+@@ -88,7 +88,7 @@ lp_fs_linear_run(const struct lp_rast_state *state,
+    const struct lp_fragment_shader_variant_key *key = &variant->key;
+    bool rgba_order = (key->cbuf_format[0] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+                       key->cbuf_format[0] == PIPE_FORMAT_R8G8B8X8_UNORM);
+-   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4];
++   uint8_t constants[LP_MAX_LINEAR_CONSTANTS * 4] = {0};
+ 
+    LP_DBG(DEBUG_RAST, "%s\n", __func__);
+ 
+diff --git a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+index e05d4ed83d3e5..8e815cd89073b 100644
+--- a/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
++++ b/src/gallium/drivers/llvmpipe/lp_state_fs_analysis.c
+@@ -242,6 +242,13 @@ llvmpipe_nir_fn_is_linear_compat(const struct nir_shader *shader,
+                return false;
+ 
+             if (intrin->intrinsic == nir_intrinsic_load_ubo) {
++               if (intrin->def.bit_size != 32 ||
++                   intrin->def.num_components > 4 ||
++                   !nir_src_is_const(intrin->src[1]) ||
++                   nir_src_as_uint(intrin->src[1]) % 4 ||
++                   nir_src_as_uint(intrin->src[1]) / 4 +
++                   intrin->def.num_components > LP_MAX_LINEAR_CONSTANTS * 4)
++                  return false;
+                if (!nir_src_is_const(intrin->src[0]))
+                   return false;
+                nir_load_const_instr *load =

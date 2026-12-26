@@ -19,8 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: plain-26.2.8
-            ref: refs/tags/mesa-26.2.8
           - name: plain-main
             ref: 83f308a58e9c16c5730690944be77f639149bb1d
     runs-on: ubuntu-22.04
@@ -59,6 +57,26 @@ jobs:
           sed -i "s/^MESA_VERSION=.*/MESA_VERSION=$(cat VERSION)/" simee/pins.env
           git status --short
           PATH=/usr/bin:$PATH simee/build.sh --work "$RUNNER_TEMP/lavapipe" build
+      - name: The same with each patch by itself, then with all of them
+        run: |
+          work=$RUNNER_TEMP/lavapipe
+          cd "$RUNNER_TEMP/plain"
+          one() {
+            PATH=/usr/bin:$PATH PYTHONPATH=$work/meson ninja -C "$work/build" src/gallium/targets/lavapipe/libvulkan_lvp.so >"$1.log" 2>&1 ||
+              { tail -40 "$1.log"; exit 1; }
+            grep -A3 "warning:" "$1.log" || true
+            mkdir -p "$work/out/patched/$1"
+            llvm-strip-15 --strip-unneeded -o "$work/out/patched/$1/libvulkan_lvp.so" "$work/build/src/gallium/targets/lavapipe/libvulkan_lvp.so"
+            cp "$work/out/lib64/vulkan/lvp_icd.json" "$work/out/patched/$1/"
+          }
+          for f in simee/plaincheck/patches/*.patch; do
+            echo "== $f"
+            git apply "$f"
+            one "$(basename "$f" .patch)"
+            git apply -R "$f"
+          done
+          for f in simee/plaincheck/patches/*.patch; do git apply "$f"; done
+          one all
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: ${{ matrix.name }}
@@ -88,7 +106,11 @@ jobs:
           mkdir -p drivers/fork-12
           tar -xzf dl/*.tar.gz -C drivers/fork-12 --strip-components=1
           args=()
-          for n in plain-26.2.8 plain-main fork-12; do
+          args+=("plain-main=$(find "$PWD/drivers/plain-main/lib64" "$PWD/drivers/lib64" -name lvp_icd.json 2>/dev/null | head -1)")
+          for icd in $(find "$PWD/drivers" -path '*/patched/*/lvp_icd.json' | sort); do
+            args+=("$(basename "$(dirname "$icd")")=$icd")
+          done
+          for n in fork-12; do
             icd=$(find "$PWD/drivers/$n" -name lvp_icd.json | head -1)
             [ -z "$icd" ] || args+=("$n=$icd")
           done

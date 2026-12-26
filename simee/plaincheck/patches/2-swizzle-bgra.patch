@@ -1,0 +1,24 @@
+diff --git a/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c b/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
+index a742773e221e2..caf9c7ebbae5b 100644
+--- a/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
++++ b/src/gallium/auxiliary/gallivm/lp_bld_nir_aos.c
+@@ -416,8 +416,8 @@ get_alu_src(struct lp_build_nir_aos_context *bld,
+    assert(value);
+ 
+    /* check if swizzling needed for the src vector */
+-   bool need_swizzle = false;
+-   for (unsigned i = 0; i < src_components; ++i) {
++   bool need_swizzle = src_components > 1 && num_components == 1;
++   for (unsigned i = 0; src_components > 1 && i < num_components; ++i) {
+       if (src.swizzle[i] != i) {
+          need_swizzle = true;
+          break;
+@@ -444,7 +444,7 @@ get_alu_src(struct lp_build_nir_aos_context *bld,
+          // result = {b0,g0,r0,a0, b1,g1,r1,a1, b2,g2,r2,a2, b3,g3,r3,a3}.
+          LLVMValueRef shuffles[LP_MAX_VECTOR_WIDTH];
+          for (unsigned i = 0; i < 16; i++) {
+-            unsigned chan = i % 4;
++            unsigned chan = bld->inv_swizzles[i % 4];
+             /* apply src register swizzle */
+             if (chan < num_components) {
+                chan = src.swizzle[chan];
