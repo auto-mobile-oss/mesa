@@ -1,0 +1,103 @@
+name: plain check
+
+# One-off, not for merging: lavapipe built from unchanged Mesa sources, compared with this fork's release on small scenes.
+on:
+  push:
+    branches: [bench/plain-check]
+
+concurrency:
+  group: plain-check
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain-26.2.8
+            ref: refs/tags/mesa-26.2.8
+          - name: plain-main
+            ref: 83f308a58e9c16c5730690944be77f639149bb1d
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            clang-15 lld-15 llvm-15 libstdc++-11-dev cmake ninja-build pkg-config bison flex curl \
+            python3 python3-mako python3-yaml python3-packaging libvulkan-dev vulkan-tools \
+            libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev libxcb-shm0-dev \
+            libxcb-sync-dev libxcb-xfixes0-dev libxshmfence-dev patch
+      - id: llvm
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lavapipe/llvm
+          key: lavapipe-llvm-v1-x86_64-${{ hashFiles('simee/pins.env', 'simee/build.sh') }}
+      - run: PATH=/usr/bin:$PATH simee/build.sh --work "$RUNNER_TEMP/lavapipe" llvm
+      - name: Unchanged Mesa, with only this fork's build script beside it
+        env:
+          REF: ${{ matrix.ref }}
+        run: |
+          mkdir "$RUNNER_TEMP/plain"
+          cd "$RUNNER_TEMP/plain"
+          git init -q
+          git fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$REF"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %cs %s'
+          cp -r "$GITHUB_WORKSPACE/simee" .
+          # The build script wants this file there. Nothing in plain Mesa includes it.
+          [ -e src/util/sse2neon.h ] || cp "$GITHUB_WORKSPACE/src/util/sse2neon.h" src/util/
+          sed -i "s/^MESA_VERSION=.*/MESA_VERSION=$(cat VERSION)/" simee/pins.env
+          git status --short
+          PATH=/usr/bin:$PATH simee/build.sh --work "$RUNNER_TEMP/lavapipe" build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/lavapipe/out/
+          if-no-files-found: error
+          retention-days: 30
+
+  check:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          path: drivers
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends build-essential libvulkan-dev glslang-tools libx11-xcb1 \
+            libxcb-dri3-0 libxcb-present0 libxcb-randr0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxshmfence1
+          gh release download lavapipe-26.2.8-12 --repo auto-mobile-oss/mesa --pattern 'lavapipe-*-linux-x86_64.tar.gz' --dir dl
+          mkdir -p drivers/fork-12
+          tar -xzf dl/*.tar.gz -C drivers/fork-12 --strip-components=1
+          args=()
+          for n in plain-26.2.8 plain-main fork-12; do
+            icd=$(find "$PWD/drivers/$n" -name lvp_icd.json | head -1)
+            [ -z "$icd" ] || args+=("$n=$icd")
+          done
+          simee/plaincheck/run.sh out "${args[@]}" | tee table.md
+          cat table.md >>"$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: check
+          path: |
+            table.md
+            out/
