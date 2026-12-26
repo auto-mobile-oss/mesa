@@ -131,8 +131,10 @@ struct lp_rasterizer
    unsigned num_threads;
    thrd_t threads[LP_MAX_THREADS];
 
-   /** For synchronizing the rasterization threads */
-   util_barrier barrier;
+   /** The other threads that still work on thread 0's scene, atomic */
+   int num_helpers;
+   /** Signalled by the last of them */
+   util_semaphore helpers_done;
 
    struct lp_fence *last_fence;
 };
@@ -232,6 +234,10 @@ lp_rast_shade_quads_all(struct lp_rasterizer_task *task,
    if (inputs->solid ||
        (inputs->core && lp_rast_is_core(inputs, x, y, 4, 4))) {
       lp_rast_solid_rect(task, inputs, x, y, 4, 4);
+      return;
+   }
+   if (inputs->core && inputs->edge) {
+      lp_rast_edge_mask(task, inputs, x, y, 0xffff);
       return;
    }
 

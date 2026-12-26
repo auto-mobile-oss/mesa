@@ -48,17 +48,12 @@ lp_rast_linear_clear(struct lp_rasterizer_task *task,
 {
    LP_DBG(DEBUG_RAST, "%s\n", __func__);
 
-   union util_color uc = arg.clear_rb->color_val;
-
    const struct lp_scene *scene = task->scene;
-   util_fill_rect(scene->cbufs[0].map,
-                  PIPE_FORMAT_B8G8R8A8_UNORM,
-                  scene->cbufs[0].stride,
-                  task->x,
-                  task->y,
-                  task->width,
-                  task->height,
-                  &uc);
+   const unsigned stride = scene->cbufs[0].stride;
+   lp_fill_rows((uint8_t *)scene->cbufs[0].map +
+                (size_t)task->y * stride + (size_t)task->x * 4,
+                stride, task->width, task->height,
+                arg.clear_rb->color_val.ui[0]);
 }
 
 

@@ -287,6 +287,7 @@ lp_setup_solid(const struct lp_setup_context *setup,
 
    inputs->solid = LP_SOLID_NO;
    inputs->core = LP_SOLID_NO;
+   inputs->edge = false;
 
    /* On less than a few blocks there is nothing to win. */
    if (!variant->solid ||
@@ -396,6 +397,8 @@ lp_setup_solid(const struct lp_setup_context *setup,
       inputs->core = solid;
       inputs->core_attr = core_input + 1;
       inputs->core_limit = core_limit;
+      /* The two inputs are the edge distance and the color. */
+      inputs->edge = UTIL_SSE2_INTRINSICS && key->num_inputs == 2;
    } else {
       inputs->solid = solid;
    }
@@ -421,21 +424,60 @@ blend_channel(uint8_t src, uint8_t dst, unsigned inv_alpha)
 
 
 #if UTIL_SSE2_INTRINSICS
-/* blend_channel() on 4 pixels, src and inv_alpha the same in all. */
+/* blend_channel() on 4 pixels, with an inv_alpha for each channel. */
 static ALWAYS_INLINE __m128i
-blend4(__m128i src, __m128i dst, __m128i inv_alpha)
+blend4_each(__m128i src, __m128i dst,
+            __m128i inv_alpha_lo, __m128i inv_alpha_hi)
 {
    const __m128i half = _mm_set1_epi16(0x80);
    const __m128i zero = _mm_setzero_si128();
    __m128i lo = _mm_unpacklo_epi8(dst, zero);
    __m128i hi = _mm_unpackhi_epi8(dst, zero);
-   lo = _mm_add_epi16(_mm_mullo_epi16(lo, inv_alpha), half);
-   hi = _mm_add_epi16(_mm_mullo_epi16(hi, inv_alpha), half);
+   lo = _mm_add_epi16(_mm_mullo_epi16(lo, inv_alpha_lo), half);
+   hi = _mm_add_epi16(_mm_mullo_epi16(hi, inv_alpha_hi), half);
    lo = _mm_srli_epi16(_mm_add_epi16(lo, _mm_srli_epi16(lo, 8)), 8);
    hi = _mm_srli_epi16(_mm_add_epi16(hi, _mm_srli_epi16(hi, 8)), 8);
    return _mm_adds_epu8(_mm_packus_epi16(lo, hi), src);
 }
+
+
+static ALWAYS_INLINE __m128i
+blend4(__m128i src, __m128i dst, __m128i inv_alpha)
+{
+   return blend4_each(src, dst, inv_alpha, inv_alpha);
+}
+
+
+/* The pixels of a row whose bits are set in the low 4 bits of mask. */
+static ALWAYS_INLINE __m128i
+row_mask(unsigned mask)
+{
+   const __m128i bits = _mm_setr_epi32(1, 2, 4, 8);
+   return _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(mask), bits), bits);
+}
+
+
+static ALWAYS_INLINE __m128i
+select4(__m128i mask, __m128i a, __m128i b)
+{
+   return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
 #endif
+
+
+/* The rows of a tile are far apart, so the hardware does not prefetch them:
+ * ask for the one this many rows down.
+ */
+#define PREFETCH_ROWS 4
+
+static inline void
+prefetch_row(const uint8_t *row, unsigned bytes)
+{
+#if defined(__GNUC__)
+   for (unsigned i = 0; i < bytes; i += 64)
+      __builtin_prefetch(row + i, 1);
+#endif
+}
 
 
 static void
@@ -453,6 +495,8 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
 
    for (unsigned y = 0; y < height; y++, dst += stride) {
       unsigned x = 0;
+      if (y + PREFETCH_ROWS < height)
+         prefetch_row(dst + (size_t)PREFETCH_ROWS * stride, width * 4);
 #if UTIL_SSE2_INTRINSICS
       for (; x + 4 <= width; x += 4) {
          const __m128i d = _mm_loadu_si128((const __m128i *)(dst + x * 4));
@@ -467,18 +511,40 @@ solid_blend(uint8_t *restrict dst, unsigned stride,
 }
 
 
+/*
+ * Fill a rectangle with one 32-bit pixel.
+ */
+void
+lp_fill_rows(uint8_t *dst, unsigned stride,
+             unsigned width, unsigned height, uint32_t pixel)
+{
+#if UTIL_SSE2_INTRINSICS
+   const __m128i p = _mm_set1_epi32(pixel);
+#endif
+
+   for (unsigned y = 0; y < height; y++, dst += stride) {
+      uint32_t *restrict row = (uint32_t *)dst;
+      unsigned x = 0;
+
+      if (y + PREFETCH_ROWS < height)
+         prefetch_row(dst + (size_t)PREFETCH_ROWS * stride, width * 4);
+#if UTIL_SSE2_INTRINSICS
+      for (; x + 4 <= width; x += 4)
+         _mm_storeu_si128((__m128i *)&row[x], p);
+#endif
+      for (; x < width; x++)
+         row[x] = pixel;
+   }
+}
+
+
 static void
 solid_fill(uint8_t *dst, unsigned stride,
            unsigned width, unsigned height, const uint8_t src[4])
 {
    uint32_t src32;
    memcpy(&src32, src, 4);
-
-   for (unsigned y = 0; y < height; y++, dst += stride) {
-      uint32_t *restrict row = (uint32_t *)dst;
-      for (unsigned x = 0; x < width; x++)
-         row[x] = src32;
-   }
+   lp_fill_rows(dst, stride, width, height, src32);
 }
 
 
@@ -539,7 +605,6 @@ lp_rast_solid_mask(struct lp_rasterizer_task *task,
    memcpy(&src32, src, 4);
    const __m128i s = _mm_set1_epi32(src32);
    const __m128i ia = _mm_set1_epi16(inv_alpha);
-   const __m128i bits = _mm_setr_epi32(1, 2, 4, 8);
 
    /* The pixels that are not in the mask are stored as they were: no other
     * thread draws on this tile.
@@ -547,12 +612,9 @@ lp_rast_solid_mask(struct lp_rasterizer_task *task,
    for (mask &= 0xffff; mask; mask >>= 4, dst += stride) {
       if (!(mask & 0xf))
          continue;
-      const __m128i in =
-         _mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(mask), bits), bits);
       const __m128i d = _mm_loadu_si128((const __m128i *)dst);
       _mm_storeu_si128((__m128i *)dst,
-                       _mm_or_si128(_mm_and_si128(in, blend4(s, d, ia)),
-                                    _mm_andnot_si128(in, d)));
+                       select4(row_mask(mask), blend4(s, d, ia), d));
    }
 #else
    u_foreach_bit(i, mask & 0xffff) {
@@ -588,6 +650,90 @@ lp_rast_is_core(const struct lp_rast_shader_inputs *inputs,
       sum += most * most;
    }
    return sum <= inputs->core_limit;
+}
+
+
+/*
+ * For a primitive with a core and inputs->edge: draw the pixels of a 4x4
+ * block that are in mask, with the color times the shader's coverage,
+ * clamp(edge.z * (1 - length(edge.xy)), 0, 1).
+ */
+void
+lp_rast_edge_mask(struct lp_rasterizer_task *task,
+                  const struct lp_rast_shader_inputs *inputs,
+                  unsigned x, unsigned y, unsigned mask)
+{
+#if UTIL_SSE2_INTRINSICS
+   /* The rasterizer may produce blocks outside the memory. */
+   if ((x % TILE_SIZE) >= task->width || (y % TILE_SIZE) >= task->height)
+      return;
+
+   const struct lp_fragment_shader_variant_key *key =
+      &task->state->variant->key;
+   const bool blend = key->blend.rt[0].blend_enable;
+   const bool bgra = key->cbuf_format[0] == PIPE_FORMAT_B8G8R8A8_UNORM;
+   const unsigned attr = inputs->core_attr;
+   const float *a0 = GET_A0(inputs)[attr];
+   const float *dadx = GET_DADX(inputs)[attr];
+   const float *dady = GET_DADY(inputs)[attr];
+   const float *color = GET_A0(inputs)[3 - attr];
+
+   const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f);
+   const __m128 scale = _mm_set1_ps(255.0f);
+   const __m128 radius = _mm_set1_ps(a0[2]);
+   const __m128 xs = _mm_add_ps(_mm_set1_ps((float)x),
+                                _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f));
+   const __m128 ex = _mm_add_ps(_mm_set1_ps(a0[0]),
+                                _mm_mul_ps(xs, _mm_set1_ps(dadx[0])));
+   const __m128 ey = _mm_add_ps(_mm_set1_ps(a0[1]),
+                                _mm_mul_ps(xs, _mm_set1_ps(dadx[1])));
+
+   unsigned stride;
+   uint8_t *dst = solid_dst(task, inputs, x, y, &stride);
+
+   for (mask &= 0xffff; mask; mask >>= 4, y++, dst += stride) {
+      if (!(mask & 0xf))
+         continue;
+
+      const __m128 ys = _mm_set1_ps((float)y);
+      const __m128 u =
+         _mm_add_ps(ex, _mm_mul_ps(ys, _mm_set1_ps(dady[0])));
+      const __m128 v =
+         _mm_add_ps(ey, _mm_mul_ps(ys, _mm_set1_ps(dady[1])));
+      const __m128 len =
+         _mm_sqrt_ps(_mm_add_ps(_mm_mul_ps(v, v), _mm_mul_ps(u, u)));
+      const __m128 coverage =
+         _mm_min_ps(_mm_max_ps(_mm_mul_ps(radius, _mm_sub_ps(one, len)),
+                               zero), one);
+
+      /* Blending nothing over what is there leaves it. */
+      if (blend && !_mm_movemask_ps(_mm_cmpgt_ps(coverage, zero)))
+         continue;
+
+      __m128i c[4];
+      for (unsigned i = 0; i < 4; i++) {
+         const __m128 value = _mm_mul_ps(_mm_set1_ps(color[i]), coverage);
+         c[i] = _mm_cvtps_epi32(
+            _mm_mul_ps(_mm_min_ps(_mm_max_ps(value, zero), one), scale));
+      }
+      const __m128i s =
+         _mm_or_si128(_mm_or_si128(c[bgra ? 2 : 0], _mm_slli_epi32(c[1], 8)),
+                      _mm_or_si128(_mm_slli_epi32(c[bgra ? 0 : 2], 16),
+                                   _mm_slli_epi32(c[3], 24)));
+
+      const __m128i d = _mm_loadu_si128((const __m128i *)dst);
+      __m128i result = s;
+      if (blend) {
+         __m128i ia = _mm_sub_epi32(_mm_set1_epi32(0xff), c[3]);
+         ia = _mm_or_si128(ia, _mm_slli_epi32(ia, 16));
+         result = blend4_each(s, d, _mm_unpacklo_epi32(ia, ia),
+                              _mm_unpackhi_epi32(ia, ia));
+      }
+      _mm_storeu_si128((__m128i *)dst, select4(row_mask(mask), result, d));
+   }
+#else
+   UNREACHABLE("inputs->edge is not set");
+#endif
 }
 
 
