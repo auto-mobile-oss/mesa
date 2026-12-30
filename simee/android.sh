@@ -88,11 +88,18 @@ llvm() {
     -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
     -DLLVM_APPEND_VC_REV=OFF -DLLVM_DISTRIBUTION_COMPONENTS="llvm-headers;llvm-libraries"
   ninja -C "$work/llvm-build" -j "$jobs" install-distribution NativeLLVMConfig
-  # llvm-config runs here and reports on the libraries beside it. Meson asks it for "native", which it
-  # takes for this machine's processor, and for system libraries, of which Android has no librt or
-  # libpthread.
   mkdir -p "$work/llvm/bin"
   cp "$work/llvm-build/NATIVE/bin/llvm-config" "$work/llvm/bin/llvm-config-here"
+  cp "$work/src/llvm/LICENSE.TXT" "$work/llvm/LICENSE.TXT"
+  echo "$LLVM_SHA256" >"$work/llvm/BUILT"
+  rm -rf "$work/llvm-build"
+}
+
+# llvm-config runs here and reports on the libraries beside it. Meson asks it for "native", which it
+# takes for this machine's processor, and for system libraries, where it names this machine's own
+# (zlib, zstd, libxml2), which the Android build of LLVM does without, and librt and libpthread, which
+# Android doesn't have. Written on every build, so a cached LLVM gets the current one.
+llvm_config() {
   cat >"$work/llvm/bin/llvm-config" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -101,12 +108,9 @@ for a in "\$@"; do
   [[ \$a != native ]] || a=$component
   args+=("\$a")
 done
-"\$(dirname "\$0")/llvm-config-here" "\${args[@]}" | sed -E 's/(^| )-l(rt|pthread)\\b//g'
+"\$(dirname "\$0")/llvm-config-here" "\${args[@]}" | sed -E 's/(^| )-l(rt|pthread|z|zstd|xml2)\\b//g'
 EOF
   chmod +x "$work/llvm/bin/llvm-config"
-  cp "$work/src/llvm/LICENSE.TXT" "$work/llvm/LICENSE.TXT"
-  echo "$LLVM_SHA256" >"$work/llvm/BUILT"
-  rm -rf "$work/llvm-build"
 }
 
 tools() {
@@ -131,6 +135,7 @@ build() {
   [[ -f $work/llvm/BUILT ]] || die "no LLVM in $work/llvm: run the llvm stage first"
   [[ $(<"$src/VERSION") == "$MESA_VERSION" ]] || die "VERSION is $(<"$src/VERSION"), pins.env says $MESA_VERSION"
   tools
+  llvm_config
   rm -rf "$work/build"
   cat >"$work/cross.ini" <<EOF
 [binaries]
