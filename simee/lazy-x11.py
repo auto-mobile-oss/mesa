@@ -22,7 +22,7 @@ PACKAGES = ["xcb", "xcb-randr", "x11", "x11-xcb", "xcb-dri3", "xcb-present", "xc
 SOURCES = ["src/vulkan", "src/x11", "src/loader", "src/gallium/frontends/lavapipe", "src/gallium/winsys/sw", "src/util"]
 # Variables can't be stubbed. libxcb finds an extension by its name and keeps the number it gave it
 # in global_id, so a copy of the variable works.
-EXTENSION_IDS = {"xcb_present_id": "Present"}
+EXTENSION_IDS = {"xcb_dri3_id": "DRI3", "xcb_present_id": "Present"}
 
 X86_64 = """
     .section .text.{name},"ax",@progbits
