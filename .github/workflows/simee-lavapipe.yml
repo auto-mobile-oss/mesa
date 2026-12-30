@@ -32,9 +32,15 @@ jobs:
       - name: Build and test
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends meson ninja-build pkg-config bison flex libgtest-dev \
+          sudo apt-get install -y -q --no-install-recommends ninja-build pkg-config bison flex libgtest-dev \
             python3-mako python3-yaml python3-packaging libdrm-dev zlib1g-dev libexpat1-dev >/dev/null
-          meson setup b -Dbuild-tests=true -Dbuildtype=debugoptimized -Db_ndebug=false -Db_sanitize=address,undefined \
+          # Mesa needs a newer Meson than Ubuntu 24.04 has: the one the driver is built with.
+          . simee/pins.env
+          curl -fsSL "$MESON_WHEEL_URL" -o "$RUNNER_TEMP/meson.whl"
+          echo "$MESON_WHEEL_SHA256  $RUNNER_TEMP/meson.whl" | sha256sum -c -
+          python3 -m zipfile -e "$RUNNER_TEMP/meson.whl" "$RUNNER_TEMP/meson"
+          export PYTHONPATH=$RUNNER_TEMP/meson
+          python3 -m mesonbuild.mesonmain setup b -Dbuild-tests=true -Dbuildtype=debugoptimized -Db_ndebug=false -Db_sanitize=address,undefined \
             -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
             -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled
           ninja -C b src/util/util_tests
