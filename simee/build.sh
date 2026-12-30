@@ -144,12 +144,19 @@ EOF
   # libdrm turns dma-bufs on (the SDK's lavapipe is built without it) and zlib the shader cache. Both
   # come from Mesa's own pins and are linked in. X11, though simee reads the frames back: simee asks
   # gfxstream for a native Vulkan swapchain, and gfxstream then needs VK_KHR_xcb_surface (simee#4157).
-  # The xcb libraries stay shared, so the driver uses the same copy as the process that owns a window.
+  # lazy-x11.py's stubs stand in for the X client libraries, which load when a window is first drawn to:
+  # the driver uses the same copy as the process that owns it, and loads on a host without them.
   # Mesa only lets libdrm fall back to its wrap when its own allow-fallback-for names it.
   # No --exclude-libs: the entry points come from an archive (liblavapipe_st), and the version
   # script's `local: *` already hides LLVM's symbols.
   local link="-Wl,--version-script=$work/exports.lds"
-  PYTHONPATH=$work/meson python3 -m mesonbuild.mesonmain setup "$work/build" "$src" \
+  rm -rf "$work/lazy-x11"
+  python3 -I "$here/lazy-x11.py" "$src" "$work/lazy-x11"
+  # shellcheck disable=SC2046
+  $CC -std=gnu11 -O2 -fPIC -Wall -Werror $(pkg-config --cflags xcb) -c "$work/lazy-x11/stubs.c" -o "$work/lazy-x11/stubs-c.o"
+  $CC -fPIC -c "$work/lazy-x11/stubs.S" -o "$work/lazy-x11/stubs-asm.o"
+  llvm-ar-15 rcs "$work/lazy-x11/liblazyx11.a" "$work/lazy-x11/stubs-c.o" "$work/lazy-x11/stubs-asm.o"
+  PKG_CONFIG_PATH=$work/lazy-x11/pkgconfig PYTHONPATH=$work/meson python3 -m mesonbuild.mesonmain setup "$work/build" "$src" \
     --native-file "$work/native.ini" --force-fallback-for=libdrm,zlib -Dallow-fallback-for=libdrm \
     -Dbuildtype=release -Db_ndebug=true -Dlibdrm:default_library=static -Dzlib:default_library=static \
     "-Dc_args=${prefix_map// /,}" "-Dcpp_args=${prefix_map// /,}" "-Dc_link_args=$link" "-Dcpp_link_args=$link" \
@@ -213,9 +220,8 @@ verify() {
   done
   needed=$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
   say "needs: $(tr '\n' ' ' <<<"$needed")"
-  # Beyond the C and C++ runtimes, only the X client libraries any X11 desktop has.
-  needed=$(grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|ld-linux-.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' <<<"$needed" |
-    grep -Ev '^(libX11\.so\.6|libX11-xcb\.so\.1|libxcb(-(dri3|present|randr|shm|sync|xfixes))?\.so\.[01]|libxshmfence\.so\.1)$' || true)
+  # The C and C++ runtimes and nothing else: the X client libraries load with the first window.
+  needed=$(grep -Ev '^(libstdc\+\+\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libc\.so\.6|ld-linux-.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' <<<"$needed" || true)
   [[ -z $needed ]] || die "needs libraries a host may lack: $needed"
   # Ubuntu 22.04's floor: glibc 2.35, libstdc++ 3.4.30 (GCC 12).
   local prefix max too_new
@@ -237,6 +243,17 @@ verify() {
   for name in VK_KHR_surface VK_KHR_xcb_surface; do
     grep -q "$name " <<<"$info" || die "no $name"
   done
+  # A window's surface, and frames shown in it: every call into the X client libraries goes through a stub.
+  if command -v xvfb-run >/dev/null && command -v vkcube >/dev/null; then
+    local driver=(env VK_DRIVER_FILES="$out/lib64/vulkan/lvp_icd.json" VK_ICD_FILENAMES="$out/lib64/vulkan/lvp_icd.json")
+    # To a file: `grep -q` ends the pipe early, which pipefail takes for a failure.
+    xvfb-run -a "${driver[@]}" vulkaninfo >"$work/x11.txt" 2>&1 || die "vulkaninfo failed with a display: $(tail -n 5 "$work/x11.txt")"
+    grep -q PRESENT_MODE_FIFO "$work/x11.txt" || die "no present modes for an X window"
+    timeout 60 xvfb-run -a "${driver[@]}" vkcube --c 60 >"$work/vkcube.txt" 2>&1 || die "vkcube failed: $(tail -n 5 "$work/vkcube.txt")"
+    say "draws to an X window"
+  else
+    say "no xvfb-run or vkcube here: drawing to an X window is not checked"
+  fi
   # Exporting them needs /dev/udmabuf, and the driver offers format modifiers only when it can.
   if [[ -r /dev/udmabuf && -w /dev/udmabuf ]]; then
     grep -q VK_EXT_image_drm_format_modifier <<<"$info" || die "can't export dma-bufs"
