@@ -1,5 +1,8 @@
 
 
+# An Android HAL module exports HMI and nothing of the LLVM linked into it, like the other drivers.
+lvp_link_args = with_platform_android ? vulkan_icd_link_args : []
+
 libvulkan_lvp = shared_library(
   'vulkan_lvp',
   [ 'lavapipe_target.c' ],
@@ -8,7 +11,7 @@ libvulkan_lvp = shared_library(
   link_whole : [ liblavapipe_st ],
   link_with : [libpipe_loader_static, libgallium, libwsw, libswdri, libws_null, libswkmsdri ],
   gnu_symbol_visibility : 'hidden',
-  link_args : [ld_args_bsymbolic, ld_args_gc_sections],
+  link_args : [ld_args_bsymbolic, ld_args_gc_sections, lvp_link_args],
   # On Apple systems, "weak" is actually "weak_import", which is slightly different.
   # The linker still expects a definition for weak symbols at build time, just not at runtime.
   # We have to forcibly ignore undefined symbols, which unfortunately applies to all symbols.
