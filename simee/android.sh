@@ -162,7 +162,7 @@ EOF
     "-Dc_args=$args" "-Dcpp_args=$args" "-Dc_link_args=$link" "-Dcpp_link_args=$link" \
     -Dplatforms=android -Dplatform-sdk-version=$api -Dandroid-stub=true -Dandroid-libbacktrace=disabled \
     -Dvulkan-drivers=swrast -Dgallium-drivers=llvmpipe -Dvulkan-layers= -Dvideo-codecs= \
-    -Dllvm=enabled -Dshared-llvm=disabled -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
+    -Dllvm=enabled -Dshared-llvm=disabled -Dcpp_rtti=false -Dopengl=false -Dgles1=disabled -Dgles2=disabled \
     -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dglvnd=disabled -Dgallium-va=disabled \
     -Dshader-cache=enabled -Dzstd=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dspirv-tools=disabled \
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dbuild-tests=false
