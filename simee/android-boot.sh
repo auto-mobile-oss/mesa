@@ -70,6 +70,8 @@ done
 on shell dumpsys gfxinfo com.android.settings >"$out/gfxinfo.txt"
 grep -E 'Total frames|Janky frames:|percentile' "$out/gfxinfo.txt" | head -8 | tee -a "$out/summary.txt" || true
 on exec-out screencap -p >"$out/settings.png"
+on shell dumpsys meminfo surfaceflinger >"$out/meminfo.txt"
+say "$want: SurfaceFlinger takes $(awk '/TOTAL PSS:/ { print $3; exit }' "$out/meminfo.txt") KB"
 
 # A blank or single-colored screen compresses to almost nothing.
 for shot in home settings; do
