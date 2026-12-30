@@ -1,0 +1,109 @@
+name: lavapipe-android
+
+# Builds the CPU Vulkan driver as an Android HAL module, for Android in a container
+# (auto-mobile-oss/simee#210). Uploads workflow artifacts; nothing is released yet.
+on:
+  push:
+    branches: ['work/android-lavapipe*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (android-${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends cmake ninja-build pkg-config bison flex curl \
+            python3 python3-mako python3-yaml python3-packaging
+
+      # Change v1 when android.sh configures LLVM differently. Saved before Mesa builds, so a failure
+      # there doesn't cost another LLVM build.
+      - name: LLVM from the cache
+        id: llvm
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lavapipe/llvm
+          key: lavapipe-android-llvm-v1-${{ matrix.arch }}-${{ hashFiles('simee/pins.env') }}
+
+      - name: Build LLVM
+        run: PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" llvm
+
+      - name: LLVM to the cache
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: ${{ runner.temp }}/lavapipe/llvm
+          key: ${{ steps.llvm.outputs.cache-primary-key }}
+
+      - name: Build and verify
+        run: |
+          PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" build
+          PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" verify
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: lavapipe-android-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/lavapipe/out/vulkan.lvp.so
+            ${{ runner.temp }}/lavapipe/symbols/vulkan.lvp.so
+          if-no-files-found: error
+          retention-days: 14
+
+  boot:
+    name: Android draws (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+        with:
+          persist-credentials: false
+      - name: Driver
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16  # v4.1.8
+        with:
+          name: lavapipe-android-${{ matrix.arch }}
+          path: ${{ runner.temp }}/driver
+      - name: Binder
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q adb
+          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+      - name: Android with the image's SwiftShader
+        run: simee/android-boot.sh "$RUNNER_TEMP/out/swiftshader"
+      - name: Android with lavapipe
+        run: simee/android-boot.sh "$RUNNER_TEMP/out/lavapipe" "$RUNNER_TEMP/driver/out/vulkan.lvp.so"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: android-boot-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14

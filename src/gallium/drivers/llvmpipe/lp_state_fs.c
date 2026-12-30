@@ -59,6 +59,7 @@
 
 #include <limits.h>
 #include "pipe/p_defines.h"
+#include "util/detect_os.h"
 #include "util/u_inlines.h"
 #include "util/u_memory.h"
 #include "util/u_pointer.h"
@@ -2984,7 +2985,8 @@ generate_unswizzled_blend(struct gallivm_state *gallivm,
     * alignment in this case.
     */
    unsigned dst_alignment;
-   if (is_1d) {
+   if (is_1d || DETECT_OS_ANDROID) {
+      /* An Android window's rows are as long as gralloc made them: 120 bytes for 30 pixels. */
       dst_alignment = (out_format_desc->block.bits + 7)/(out_format_desc->block.width * 8);
    } else {
       dst_alignment = dst_type.length * dst_type.width / 8;

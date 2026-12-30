@@ -21,6 +21,8 @@
  * IN THE SOFTWARE.
  */
 
+#include <errno.h>
+#include <inttypes.h>
 #include "lvp_private.h"
 #include "lvp_conv.h"
 #include "lvp_acceleration_structure.h"
@@ -1538,6 +1540,15 @@ lvp_physical_device_init(struct lvp_physical_device *device,
       device->vk.supported_extensions.ANDROID_external_memory_android_hardware_buffer = true;
 #endif
 
+#if DETECT_OS_ANDROID
+   /* Without a real sync file (no /dev/udmabuf), an export gives -1, which the spec says is a payload
+    * that has signaled. Android 15's ANGLE polls that -1 and never returns: SurfaceFlinger hangs on its
+    * first frame. It waits on an ordinary VkFence when there is no fence export.
+    */
+   if (!device->pscreen->caps.native_fence_fd)
+      device->vk.supported_extensions.KHR_external_fence_fd = false;
+#endif
+
    /* SNORM blending on llvmpipe fails CTS - disable by default */
    device->snorm_blend = debug_get_bool_option("LVP_SNORM_BLEND", false);
 
@@ -2237,10 +2248,13 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
       const bool dmabuf = memory_type == LVP_DEVICE_MEMORY_TYPE_DMA_BUF;
       uint64_t size;
       if(!device->pscreen->import_memory_fd(device->pscreen, import_info->fd, &mem->pmem, &size, dmabuf)) {
+         mesa_loge("lavapipe: can't map the imported memory: %s", strerror(errno));
          error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          goto fail;
       }
       if(size < pAllocateInfo->allocationSize) {
+         mesa_loge("lavapipe: the imported memory has %" PRIu64 " bytes, %" PRIu64 " are needed",
+                   size, (uint64_t)pAllocateInfo->allocationSize);
          device->pscreen->free_memory_fd(device->pscreen, mem->pmem);
          error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          goto fail;
@@ -2873,9 +2887,14 @@ VKAPI_ATTR void VKAPI_CALL lvp_GetPhysicalDeviceExternalFenceProperties(
    const VkPhysicalDeviceExternalFenceInfo    *pExternalFenceInfo,
    VkExternalFenceProperties                  *pExternalFenceProperties)
 {
+   VK_FROM_HANDLE(lvp_physical_device, pdevice, physicalDevice);
    const VkExternalFenceHandleTypeFlagBits handle_type = pExternalFenceInfo->handleType;
 
-   if (handle_type == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT) {
+   /* Android's loader offers VK_EXT_swapchain_maintenance1 by this answer alone, then calls
+    * vkImportFenceFdKHR, which it has only with the extension.
+    */
+   if (handle_type == VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT &&
+       pdevice->vk.supported_extensions.KHR_external_fence_fd) {
       pExternalFenceProperties->exportFromImportedHandleTypes =
          VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
       pExternalFenceProperties->compatibleHandleTypes =
