@@ -33,6 +33,7 @@
 #include "vk_android.h"
 
 #include "lvp_private.h"
+#include "vk_enum_to_str.h"
 
 VKAPI_ATTR VkResult VKAPI_CALL
 lvp_GetSwapchainGrallocUsageANDROID(VkDevice device_h,
@@ -158,9 +159,12 @@ lvp_bind_anb_memory(struct lvp_device *device,
    };
 
    VkResult result = lvp_image_init(device, image, &create_info);
+   if (result == VK_SUCCESS)
+      result = vk_android_import_anb(&device->vk, &create_info, &device->vk.alloc,
+                                     &image->vk);
    if (result != VK_SUCCESS)
-      return result;
-
-   return vk_android_import_anb(&device->vk, &create_info, &device->vk.alloc,
-                                &image->vk);
+      mesa_loge("lavapipe: can't use the window's buffer (%ux%u, stride %d, format %d): %s",
+                image->vk.extent.width, image->vk.extent.height, anb_info->stride,
+                anb_info->format, vk_Result_to_str(result));
+   return result;
 }

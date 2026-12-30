@@ -64,7 +64,9 @@ lvp_image_init(struct lvp_device *device, struct lvp_image *image,
    /* This section is removed by the optimizer for non-ANDROID builds */
    VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
    VkSubresourceLayout a_plane_layouts[LVP_MAX_PLANE_COUNT];
-   if (vk_image_is_android_native_buffer(&image->vk)) {
+   /* An image of a swapchain is an alias: it gets its buffer when it is bound (lvp_bind_anb_memory). */
+   if (vk_image_is_android_native_buffer(&image->vk) ||
+       vk_image_is_android_native_buffer_alias(&image->vk)) {
       VkResult result = vk_android_get_anb_layout(
          pCreateInfo, &eci, a_plane_layouts, LVP_MAX_PLANE_COUNT);
       if (result != VK_SUCCESS)

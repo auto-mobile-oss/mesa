@@ -21,6 +21,8 @@
  * IN THE SOFTWARE.
  */
 
+#include <errno.h>
+#include <inttypes.h>
 #include "lvp_private.h"
 #include "lvp_conv.h"
 #include "lvp_acceleration_structure.h"
@@ -2246,10 +2248,13 @@ VKAPI_ATTR VkResult VKAPI_CALL lvp_AllocateMemory(
       const bool dmabuf = memory_type == LVP_DEVICE_MEMORY_TYPE_DMA_BUF;
       uint64_t size;
       if(!device->pscreen->import_memory_fd(device->pscreen, import_info->fd, &mem->pmem, &size, dmabuf)) {
+         mesa_loge("lavapipe: can't map the imported memory: %s", strerror(errno));
          error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          goto fail;
       }
       if(size < pAllocateInfo->allocationSize) {
+         mesa_loge("lavapipe: the imported memory has %" PRIu64 " bytes, %" PRIu64 " are needed",
+                   size, (uint64_t)pAllocateInfo->allocationSize);
          device->pscreen->free_memory_fd(device->pscreen, mem->pmem);
          error = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          goto fail;
