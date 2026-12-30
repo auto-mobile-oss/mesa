@@ -1538,6 +1538,15 @@ lvp_physical_device_init(struct lvp_physical_device *device,
       device->vk.supported_extensions.ANDROID_external_memory_android_hardware_buffer = true;
 #endif
 
+#if DETECT_OS_ANDROID
+   /* Without a real sync file (no /dev/udmabuf), an export gives -1, which the spec says is a payload
+    * that has signaled. Android 15's ANGLE polls that -1 and never returns: SurfaceFlinger hangs on its
+    * first frame. It waits on an ordinary VkFence when there is no fence export.
+    */
+   if (!device->pscreen->caps.native_fence_fd)
+      device->vk.supported_extensions.KHR_external_fence_fd = false;
+#endif
+
    /* SNORM blending on llvmpipe fails CTS - disable by default */
    device->snorm_blend = debug_get_bool_option("LVP_SNORM_BLEND", false);
 
