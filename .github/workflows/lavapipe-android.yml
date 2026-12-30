@@ -1,10 +1,12 @@
 name: lavapipe-android
 
 # Builds the CPU Vulkan driver as an Android HAL module, for Android in a container
-# (auto-mobile-oss/simee#210). Uploads workflow artifacts; nothing is released yet.
+# (auto-mobile-oss/simee#210), and boots Android with it. A tag android-lavapipe-* releases the build once
+# Android draws with it on both architectures.
 on:
   push:
     branches: ['work/android-lavapipe*']
+    tags: ['android-lavapipe-*']
   workflow_dispatch:
 
 permissions:
@@ -59,6 +61,19 @@ jobs:
           PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" build
           PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" verify
 
+      - name: Package
+        env:
+          LAVAPIPE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'android-lavapipe-dev' }}
+        run: PATH=/usr/bin:$PATH simee/android.sh --arch ${{ matrix.arch }} --work "$RUNNER_TEMP/lavapipe" package
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dist-android-${{ matrix.arch }}
+          path: ${{ runner.temp }}/lavapipe/dist
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -107,3 +122,36 @@ jobs:
           name: android-boot-${{ matrix.arch }}
           path: ${{ runner.temp }}/out
           retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/android-lavapipe-')
+    needs: [build, boot]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16  # v4.1.8
+        with:
+          path: dist
+          pattern: dist-android-*
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum --check ./*.sha256
+          cat ./*.sha256 >SHA256SUMS
+          {
+            echo "Mesa's lavapipe (Vulkan on the CPU) as an Android HAL module, for Android in simee's container, built from \`$GITHUB_SHA\`."
+            echo
+            echo "Each tarball holds \`lib64/hw/vulkan.lvp.so\`, \`licenses/\` and \`BUILD-INFO.json\`; the \`-symbols\` tarballs hold the same driver with its symbol table."
+            echo
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --latest=false --title "$TAG" --notes-file notes.md ./*.tar.gz SHA256SUMS

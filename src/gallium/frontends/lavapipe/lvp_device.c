@@ -68,7 +68,13 @@
 #define LVP_USE_WSI_PLATFORM
 #endif
 
-#if LLVM_VERSION_MAJOR >= 10
+#if DETECT_OS_ANDROID
+/* Android 15 was built with a header from before Vulkan 1.4 was final, whose
+ * VkPhysicalDeviceVulkan14Features lacks the last field, so `cmd gpu vkjson`
+ * aborts on any driver that says 1.4.
+ */
+#define LVP_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
+#elif LLVM_VERSION_MAJOR >= 10
 #define LVP_API_VERSION VK_MAKE_VERSION(1, 4, VK_HEADER_VERSION)
 #else
 #define LVP_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
