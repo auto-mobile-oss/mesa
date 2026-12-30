@@ -160,7 +160,8 @@ EOF
   # Lists in Meson's own syntax: these arguments have commas in them.
   local args="['-ffile-prefix-map=$work=.', '-ffile-prefix-map=$src=mesa']"
   # Mesa's own list for an Android HAL module: HMI and nothing of LLVM, which would clash with another copy.
-  local link="['-static-libstdc++', '-Wl,-z,max-page-size=16384', '-Wl,--version-script=$src/src/vulkan/vulkan-android.sym']"
+  # Meson links small test programs with the same arguments, and they have no HMI: hence --undefined-version.
+  local link="['-static-libstdc++', '-Wl,-z,max-page-size=16384', '-Wl,--undefined-version', '-Wl,--version-script=$src/src/vulkan/vulkan-android.sym']"
   PYTHONPATH=$work/meson python3 -m mesonbuild.mesonmain setup "$work/build" "$src" \
     --cross-file "$work/cross.ini" --native-file "$work/native.ini" \
     --force-fallback-for=libdrm,zlib -Dallow-fallback-for=libdrm \
