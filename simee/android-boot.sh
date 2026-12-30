@@ -56,7 +56,9 @@ gles=$(grep -m1 '^GLES:' "$out/surfaceflinger.txt" || true)
 say "$gles"
 status=0
 [[ $gles == *"$want"* ]] || { say "SurfaceFlinger doesn't draw with $want"; status=1; }
+# gpuservice asks the driver everything Android's own code asks.
 on shell cmd gpu vkjson >"$out/vkjson.txt" || true
+grep -q '"deviceName"' "$out/vkjson.txt" || { say "cmd gpu vkjson has no device"; status=1; }
 on exec-out screencap -p >"$out/home.png"
 on shell am start -W -a android.settings.SETTINGS >"$out/settings.txt"
 sleep 5

@@ -3,12 +3,14 @@
 # what an Android userspace in a container draws with, instead of the SwiftShader in its image.
 # simee/build.sh builds the driver for a Linux host; the pins are the same.
 #
-#   simee/android.sh --arch x86_64|arm64 [--work DIR] [--jobs N] [all|llvm|build|verify]
+#   simee/android.sh --arch x86_64|arm64 [--work DIR] [--jobs N] [all|llvm|build|verify|package]
 #
 #   all      llvm, build, then verify (the default)
 #   llvm     LLVM's static libraries for Android, in DIR/llvm; kept if they are there
 #   build    the driver, in DIR/out/vulkan.lvp.so: a Vulkan HAL module (/vendor/lib64/hw)
 #   verify   its entry point and the libraries it needs
+#   package  DIR/dist: a tarball with the driver, licenses and BUILD-INFO.json, one with its symbols, and
+#            their hashes. LAVAPIPE_VERSION names them (android-lavapipe-dev without it)
 #
 # Runs on Linux x86_64, whatever --arch is. DIR defaults to simee/out-android-<arch>.
 # Needs: ANDROID_NDK_ROOT (r27 or later), a C++ compiler for this machine, cmake, ninja, pkg-config,
@@ -26,7 +28,7 @@ while [[ $# -gt 0 ]]; do
     --arch) arch=${2:?--arch needs a value} && shift 2 ;;
     --work) work=${2:?--work needs a directory} && shift 2 ;;
     --jobs) jobs=${2:?--jobs needs a number} && shift 2 ;;
-    all | llvm | build | verify) stage=$1 && shift ;;
+    all | llvm | build | verify | package) stage=$1 && shift ;;
     *)
       sed -n '2,/^set -/p' "$0" | sed '$d;s/^# \{0,1\}//' >&2
       exit 2
@@ -191,6 +193,45 @@ verify() {
   # What Android lets a vendor's library use.
   needed=$(grep -Ev '^lib(c|m|dl|log|sync|nativewindow|hardware)\.so$' <<<"$needed" || true)
   [[ -z $needed ]] || die "needs libraries a vendor partition may lack: $needed"
+}
+
+package() {
+  [[ -f $lib && -f $work/symbols/vulkan.lvp.so ]] || die "no $lib: run the build stage first"
+  local version=${LAVAPIPE_VERSION:-android-lavapipe-dev} name top=$work/package
+  name=$version-android-$arch
+  rm -rf "$top" "$work/dist"
+  mkdir -p "$top/$name/lib64/hw" "$top/$name/licenses" "$top/$name-symbols" "$work/dist"
+  cp "$lib" "$top/$name/lib64/hw/"
+  cp "$work/symbols/vulkan.lvp.so" "$top/$name-symbols/"
+  local to=$top/$name/licenses
+  cp "$src/docs/license.rst" "$to/mesa.rst"
+  cp "$src/licenses/MIT" "$to/mesa-MIT.txt"
+  cp "$work/llvm/LICENSE.TXT" "$to/llvm.txt"
+  cp "$ndk/NOTICE.toolchain" "$to/ndk-toolchain.txt" # libc++ and compiler-rt are linked in
+  cp "$src"/subprojects/zlib-*/LICENSE "$to/zlib.txt"
+  # No license file of their own: the notice is at the top of their sources.
+  sed -n '1,/\*\//p' "$src"/subprojects/libdrm-*/xf86drm.c >"$to/libdrm.txt"
+  sed -n '1,/\*\//p' "$src/src/util/sse2neon.h" >"$to/sse2neon.txt"
+  VERSION=$version python3 -I - "$top/$name/BUILD-INFO.json" <<EOF
+import json, os, sys
+json.dump({
+  "version": os.environ["VERSION"],
+  "source": "https://github.com/auto-mobile-oss/mesa",
+  "commit": "$(git -C "$src" rev-parse HEAD)",
+  "mesa": {"version": "$MESA_VERSION", "url": "$MESA_URL", "sha256": "$MESA_SHA256"},
+  "llvm": {"version": "$LLVM_VERSION", "url": "$LLVM_URL", "sha256": "$LLVM_SHA256"},
+  "ndk": "$(sed -n 's/^Pkg.Revision *= *//p' "$ndk/source.properties")",
+  "os": "android", "arch": "$arch", "api": $api,
+  "library": "lib64/hw/vulkan.lvp.so",
+}, open(sys.argv[1], "w"), indent=2)
+EOF
+  find "$to" -type f -empty | grep . && die "an empty license file"
+  local n
+  for n in "$name" "$name-symbols"; do
+    tar -C "$top" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - "$n" | gzip -9n >"$work/dist/$n.tar.gz"
+    (cd "$work/dist" && sha256sum "$n.tar.gz" >"$n.tar.gz.sha256")
+  done
+  say "packed $(cd "$work/dist" && echo ./*.tar.gz)"
 }
 
 if [[ $stage == all ]]; then
