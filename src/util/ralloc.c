@@ -584,8 +584,12 @@ ralloc_vasprintf_rewrite_tail(char **str, size_t *start, const char *fmt,
 
 #define NUM_FREELIST_BUCKETS (MAX_FREELIST_SIZE / FREELIST_ALIGNMENT)
 
-/* The size of a slab. */
-#define SLAB_SIZE (32 * 1024)
+/* The size of a bucket's first slab, and what the later ones double up to. A context holds up to
+ * NUM_FREELIST_BUCKETS kinds of slab, and most hold one small shader: with only large slabs, each
+ * would take hundreds of kilobytes for a few objects per slab.
+ */
+#define MIN_SLAB_SIZE 1024
+#define MAX_SLAB_SIZE (32 * 1024)
 
 #define GC_CONTEXT_CANARY 0xAF6B6C83
 #define GC_CANARY 0xAF6B5B72
@@ -630,6 +634,9 @@ typedef struct gc_slab {
 
    gc_ctx *ctx;
 
+   /* What the slab may use, this header included. */
+   uint32_t size;
+
    /* Objects are allocated using either linear or freelist allocation. "next_available" is the
     * pointer used for linear allocation, while "freelist" is the next free object for freelist
     * allocation.
@@ -662,6 +669,9 @@ struct gc_ctx {
        * allocating. The member must be aligned identically to gc_slab.free_link.
        */
       alignas(HEADER_ALIGN) struct list_head free_slabs;
+
+      /* The size of the next slab. */
+      uint32_t next_size;
    } slabs[NUM_FREELIST_BUCKETS];
 
    uint8_t current_gen;
@@ -725,6 +735,7 @@ gc_context(const void *parent)
    for (unsigned i = 0; i < NUM_FREELIST_BUCKETS; i++) {
       list_inithead(&ctx->slabs[i].slabs);
       list_inithead(&ctx->slabs[i].free_slabs);
+      ctx->slabs[i].next_size = MIN_SLAB_SIZE;
    }
 #ifndef NDEBUG
    ctx->canary = GC_CONTEXT_CANARY;
@@ -746,12 +757,13 @@ gc_bucket_for_size(uint32_t size)
    return (size - 1) / FREELIST_ALIGNMENT;
 }
 
-static_assert(UINT32_MAX >= SLAB_SIZE, "SLAB_SIZE use uint32_t");
+static_assert(UINT16_MAX >= MAX_SLAB_SIZE, "gc_block_header::slab_offset is uint16_t");
+static_assert(MIN_SLAB_SIZE >= sizeof(gc_slab) + MAX_FREELIST_SIZE, "a slab holds at least one object");
 
 static uint32_t
-gc_bucket_num_objs(uint32_t bucket)
+gc_slab_num_objs(uint32_t slab_size, uint32_t bucket)
 {
-   return (SLAB_SIZE - sizeof(gc_slab)) / gc_bucket_obj_size(bucket);
+   return (slab_size - sizeof(gc_slab)) / gc_bucket_obj_size(bucket);
 }
 
 static gc_block_header *
@@ -765,7 +777,7 @@ alloc_from_slab(gc_slab *slab, uint32_t bucket)
        */
       header = slab->freelist;
       slab->freelist = get_gc_freelist_next(slab->freelist);
-   } else if (slab->next_available + size <= ((char *) slab) + SLAB_SIZE) {
+   } else if (slab->next_available + size <= ((char *) slab) + slab->size) {
       header = (gc_block_header *) slab->next_available;
       header->slab_offset = (char *) header - (char *) slab;
       header->bucket = bucket;
@@ -823,28 +835,32 @@ free_from_slab(gc_block_header *header, bool keep_empty_slabs)
 }
 
 static uint32_t
-get_slab_size(uint32_t bucket)
+get_slab_alloc_size(uint32_t slab_size, uint32_t bucket)
 {
-   /* SLAB_SIZE rounded down to a multiple of the object size so that it's not larger than what can
+   /* slab_size rounded down to a multiple of the object size so that it's not larger than what can
     * be used.
     */
    uint32_t obj_size = gc_bucket_obj_size(bucket);
-   uint32_t num_objs = gc_bucket_num_objs(bucket);
+   uint32_t num_objs = gc_slab_num_objs(slab_size, bucket);
    return align((uint32_t)sizeof(gc_slab) + num_objs * obj_size, alignof(gc_slab));
 }
 
 static gc_slab *
 create_slab(gc_ctx *ctx, unsigned bucket)
 {
-   gc_slab *slab = ralloc_size(ctx, get_slab_size(bucket));
+   uint32_t size = ctx->slabs[bucket].next_size;
+   gc_slab *slab = ralloc_size(ctx, get_slab_alloc_size(size, bucket));
    if (unlikely(!slab))
       return NULL;
 
+   ctx->slabs[bucket].next_size = MIN2(size * 2, MAX_SLAB_SIZE);
+
    slab->ctx = ctx;
+   slab->size = size;
    slab->freelist = NULL;
    slab->next_available = (char*)(slab + 1);
    slab->num_allocated = 0;
-   slab->num_free = gc_bucket_num_objs(bucket);
+   slab->num_free = gc_slab_num_objs(size, bucket);
 
    list_addtail(&slab->link, &ctx->slabs[bucket].slabs);
    list_addtail(&slab->free_link, &ctx->slabs[bucket].free_slabs);
