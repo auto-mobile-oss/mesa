@@ -37,6 +37,7 @@
 #include "lp_scene.h"
 #include "lp_setup_context.h"
 #include "lp_solid.h"
+#include "util/log.h"
 #include "lp_state_fs.h"
 #include "lp_state_setup.h"
 
@@ -271,6 +272,54 @@ lp_solid_check_variant(const struct lp_fragment_shader_variant_key *key)
 }
 
 
+/* PROBE, never to merge: the covered boxes' area by variant, in the log. */
+static struct { const void *v; uint64_t area; unsigned prims; char what[200]; } probe_t[256];
+static uint64_t probe_total, probe_zs, probe_perm;
+static unsigned probe_n, probe_calls;
+
+static void
+probe_area(const struct lp_setup_context *setup, const struct u_rect *box)
+{
+   const struct lp_fragment_shader_variant *v = setup->fs.current.variant;
+   const struct lp_scene *scene = setup->scene;
+   const int x0 = MAX2(box->x0, 0), y0 = MAX2(box->y0, 0);
+   const int x1 = MIN2(box->x1, (int)scene->fb.width - 1), y1 = MIN2(box->y1, (int)scene->fb.height - 1);
+   if (x1 < x0 || y1 < y0)
+      return;
+   const uint64_t area = (uint64_t)(x1 - x0 + 1) * (y1 - y0 + 1);
+   unsigned i = 0;
+   while (i < probe_n && probe_t[i].v != v)
+      i++;
+   if (i == ARRAY_SIZE(probe_t))
+      return;
+   if (i == probe_n) {
+      const struct lp_fragment_shader_variant_key *k = &v->key;
+      probe_n++;
+      probe_t[i].v = v;
+      snprintf(probe_t[i].what, sizeof probe_t[i].what,
+               "fs%u kind %d solid %d opaque %d linear %d blit %d cb %d zs %d z %d s %d blend %d f %d/%d smp %u ms %u fbzs %d q %d perm %d",
+               v->shader->no, v->shader->kind, v->solid, v->opaque, v->jit_linear != NULL, v->blit,
+               k->cbuf_format[0], k->zsbuf_format, k->depth.enabled, k->stencil[0].enabled,
+               k->blend.rt[0].blend_enable, k->blend.rt[0].rgb_src_factor, k->blend.rt[0].rgb_dst_factor,
+               k->nr_samplers, scene->fb_max_samples, scene->fb.zsbuf.texture != NULL,
+               scene->had_queries || setup->active_binned_queries, scene->permit_linear_rasterizer);
+   }
+   probe_t[i].area += area;
+   probe_t[i].prims++;
+   probe_total += area;
+   probe_zs += scene->fb.zsbuf.texture ? area : 0;
+   probe_perm += scene->permit_linear_rasterizer ? area : 0;
+   if (++probe_calls % 4000 == 0) {
+      mesa_logi("PROBE total %llu zs %llu perm %llu", (unsigned long long)probe_total,
+                (unsigned long long)probe_zs, (unsigned long long)probe_perm);
+      for (i = 0; i < probe_n; i++) {
+         if (probe_t[i].area * 100 > probe_total)
+            mesa_logi("PROBE %4.1f%% prims %u %s", 100.0 * probe_t[i].area / probe_total, probe_t[i].prims, probe_t[i].what);
+      }
+   }
+}
+
+
 /*
  * Call after the coefficients and the raster state are in inputs: decides
  * whether the primitive is solid, and if so finds its color.
@@ -288,6 +337,8 @@ lp_setup_solid(const struct lp_setup_context *setup,
    inputs->solid = LP_SOLID_NO;
    inputs->core = LP_SOLID_NO;
    inputs->edge = false;
+
+   probe_area(setup, box);
 
    /* On less than a few blocks there is nothing to win. */
    if (!variant->solid ||
