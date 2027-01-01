@@ -333,7 +333,12 @@ for name, shader, limit in (("images", "image-stencil", 2), ("glyphs", "glyph-st
                             ("rounded edges", "round-stencil", 1), ("images, no perspective", "image-android", 2),
                             ("stretched images, no perspective", "stretch-android", 2)):
     frames += [(f"{name}, with a stencil buffer", shader, limit, ("new",), "new-nolinear"),
-               (f"{name}, with a stencil buffer, against the release", shader, limit, ("new",), "base")]
+               # The release clips to the target when there is a stencil buffer, which moves samples on
+               # edges and texel boundaries.  Without one it doesn't, and those are the frames to match.
+               (f"{name}, with a stencil buffer, against the release without", shader, limit, ("new",),
+                f"{shader.split('-')[0]}-base"),
+               (f"{name}, the release with a stencil buffer and without", shader, 255, ("base",),
+                f"{shader.split('-')[0]}-base")]
 # The vector widths and shortcuts of the fast path must not change a byte.
 frames += [(f"{shader}, against the release", shader, 0, ("new",), "base")
            for shader in ("scaled", "image", "image-bgra", "mask", "mask-bgra", "stretch", "stretch-both", "stretch-bgra",
@@ -352,7 +357,7 @@ for name, shader in (("push constant at 16", "push16"), ("vec3 push constant", "
 frames += [("two opaque quads after a clear", "first-clear", 0, ("new",), "base"),
            ("two opaque quads, no clear", "first-keep", 0, ("new",), "base")]
 for name, shader, limit, builds, refbuild in frames:
-    ref = open(f"{sys.argv[3]}/{shader}-{refbuild}.rgba", "rb").read()
+    ref = open(f"{sys.argv[3]}/{refbuild if refbuild.endswith('-base') else f'{shader}-{refbuild}'}.rgba", "rb").read()
     for b in builds:
         got = open(f"{sys.argv[3]}/{shader}-{b}.rgba", "rb").read()
         if len(got) != len(ref):
