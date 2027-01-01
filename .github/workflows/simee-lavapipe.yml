@@ -101,6 +101,19 @@ jobs:
           version=${TAG#lavapipe-}
           PATH=/usr/bin:$PATH simee/build.sh --work "$RUNNER_TEMP/lavapipe" ${version:+--version "$version"} all
 
+      # The code generator differs by CPU (SSE and AVX, NEON), so its tests run on both. After packaging:
+      # they configure the same build again.
+      - name: Mesa's own tests of the generated conversions and blending
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: |
+          sudo apt-get install -y -q --no-install-recommends libgtest-dev >/dev/null
+          export PATH=/usr/bin:$PATH PYTHONPATH=$RUNNER_TEMP/lavapipe/meson
+          b=$RUNNER_TEMP/lavapipe/build t=src/gallium/drivers/llvmpipe
+          python3 -m mesonbuild.mesonmain configure "$b" -Dbuild-tests=true
+          ninja -C "$b" $t/lp_test_conv $t/lp_test_blend $t/lp_test_format $t/lp_test_arit
+          for i in conv blend format arit; do timeout 300 "$b/$t/lp_test_$i" >"$RUNNER_TEMP/$i.txt" 2>&1 || { tail -40 "$RUNNER_TEMP/$i.txt"; echo "::error::lp_test_$i"; failed=1; }; done
+          [ -z "${failed:-}" ]
+
       - name: Show build info
         run: cat "$RUNNER_TEMP"/lavapipe/out/BUILD-INFO.json
 
