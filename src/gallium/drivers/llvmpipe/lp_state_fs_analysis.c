@@ -30,6 +30,8 @@
 #include "util/u_math.h"
 #include "lp_debug.h"
 #include "lp_solid.h"
+#include "util/log.h"
+#include "nir.h"
 #include "lp_state.h"
 #include "lp_stretch.h"
 #include "lp_blur.h"
@@ -1362,6 +1364,8 @@ void
 llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
 {
    shader->solid = lp_solid_check_shader(shader->base.ir.nir);
+   mesa_logi("PROBE SHADER fs%u", shader->no); /* PROBE */
+   nir_log_shaderi(shader->base.ir.nir);
    shader->core_input = shader->solid ?
       lp_solid_find_core_input(shader->base.ir.nir) : -1;
    shader->is_handle_copy =
