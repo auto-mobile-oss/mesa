@@ -290,6 +290,12 @@ lp_fs_linear_run(const struct lp_rast_state *state,
       goto fail;
    }
 
+   if (handles && variant->shader->linear_noperspective && a0[0][3] != 1.0f) {
+      if (LP_DEBUG & DEBUG_LINEAR2)
+         debug_printf("  -- noperspective and w not 1\n");
+      goto fail;
+   }
+
    /* All of the constant buffer is converted, whatever the shader reads. */
    if (state->jit_resources.constants[0].num_elements > ARRAY_SIZE(constants)) {
       if (LP_DEBUG & DEBUG_LINEAR2)

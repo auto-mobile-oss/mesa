@@ -114,7 +114,7 @@ lp_setup_get_empty_scene(struct lp_setup_context *setup)
    }
 
    setup->scene = setup->scenes[i];
-   setup->scene->permit_linear_rasterizer = setup->permit_linear_rasterizer;
+   setup->scene->permit_linear_rasterizer = setup->scene_linear;
 
    /* XXX: doing that here is ugly... */
    setup->scene->fb_max_samples = util_framebuffer_get_num_samples(&setup->fb);
@@ -879,10 +879,15 @@ lp_setup_linear_rasterizer_supported(void)
 
 void
 lp_setup_set_linear_mode(struct lp_setup_context *setup,
-                         bool mode)
+                         bool mode, bool scene_linear)
 {
-   setup->permit_linear_rasterizer = mode &&
-                                     lp_setup_linear_rasterizer_supported();
+   setup->scene_linear = scene_linear;
+
+   if (setup->permit_linear_rasterizer != mode) {
+      setup->permit_linear_rasterizer = mode;
+      /* The draw regions depend on it. */
+      setup->dirty |= LP_SETUP_NEW_SCISSOR;
+   }
 }
 
 

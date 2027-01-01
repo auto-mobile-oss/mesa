@@ -202,6 +202,11 @@ struct lp_fragment_shader
     */
    bool is_handle_copy;
 
+   /* For is_handle_copy: inputs without perspective, which the linear path
+    * takes where w is 1, as both interpolations are the same there.
+    */
+   bool linear_noperspective;
+
    /* The color depends on nothing but inputs and uniforms (lp_solid.c). */
    bool solid;
 

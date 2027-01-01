@@ -79,6 +79,12 @@ glyph_frag() {
 glyph_frag glyph-texel "color * texture(texSampler, uv, -0.475)"
 glyph_frag glyph-plain "texture(texSampler, uv, -0.475).rrrr"
 glyph_frag glyph-swizzle "color.bgra * texture(texSampler, uv, -0.475).r"
+# The shaders as Skia writes them for Android: where nothing has perspective, the inputs say so.
+for s in image glyph mask stretch blur mix filter cover; do
+  sed -E 's/^(layout\(location = [0-9]+\)) in /\1 noperspective in /' "$here/$s.frag" >"$out/$s-noperspective.frag"
+  grep -q noperspective "$out/$s-noperspective.frag"
+  glslangValidator -V -o "$out/$s-noperspective.spv" "$out/$s-noperspective.frag" >/dev/null
+done
 # The environment that runs build $1 (base, new, new-nolinear or new-norect), into the array envs.
 set_envs() {
   local dir=$new
@@ -165,6 +171,21 @@ for b in base new new-nolinear; do
   steady "$b" filter-all-bgra filter --instances 150 --filter-all --bgra
   steady "$b" cover cover --instances 150
   steady "$b" cover-bgra cover --instances 150 --bgra
+  # Inputs without perspective, a stencil buffer that few draws test, and both, as in Android's windows.
+  steady "$b" image-noperspective image-noperspective --instances 150
+  steady "$b" glyph-noperspective glyph-noperspective --instances 4000 --mask --nearest
+  steady "$b" mask-noperspective mask-noperspective --instances 150 --mask
+  steady "$b" stretch-noperspective stretch-noperspective --instances 150 --stretch
+  steady "$b" blur-noperspective blur-noperspective --instances 150 --blur
+  steady "$b" mix-noperspective mix-noperspective --instances 150 --blur
+  steady "$b" filter-noperspective filter-noperspective --instances 150 --filter
+  steady "$b" cover-noperspective cover-noperspective --instances 150
+  steady "$b" image-stencil image --instances 150 --stencil
+  steady "$b" glyph-stencil glyph --instances 4000 --mask --nearest --stencil
+  steady "$b" solid-stencil solid --instances 150 --stencil
+  steady "$b" round-stencil round --instances 150 --stencil
+  steady "$b" image-android image-noperspective --instances 150 --stencil
+  steady "$b" stretch-android stretch-noperspective --instances 150 --stretch --stencil
 done
 for b in new new-nolinear; do
   # glyph-texel and glyph-red read an RGBA8 texture.
@@ -306,6 +327,13 @@ frames = [("1:1", "texture", 1, both, "base"), ("scaled", "scaled", 2, both, "ba
           ("icons, all blend factors, BGRA8 target", "filter-all-bgra", 2, ("new",), "new-nolinear"),
           ("images times coverage", "cover", 2, ("new",), "new-nolinear"),
           ("images times coverage, BGRA8 target", "cover-bgra", 2, ("new",), "new-nolinear")]
+for shader, limit in (("image", 2), ("glyph", 0), ("mask", 2), ("stretch", 2), ("blur", 1), ("mix", 2), ("filter", 2), ("cover", 2)):
+    frames += [(f"{shader}, no perspective", f"{shader}-noperspective", limit, ("new",), "new-nolinear")]
+for name, shader, limit in (("images", "image-stencil", 2), ("glyphs", "glyph-stencil", 0), ("solid shapes", "solid-stencil", 0),
+                            ("rounded edges", "round-stencil", 1), ("images, no perspective", "image-android", 2),
+                            ("stretched images, no perspective", "stretch-android", 2)):
+    frames += [(f"{name}, with a stencil buffer", shader, limit, ("new",), "new-nolinear"),
+               (f"{name}, with a stencil buffer, against the release", shader, limit, ("new",), "base")]
 # The vector widths and shortcuts of the fast path must not change a byte.
 frames += [(f"{shader}, against the release", shader, 0, ("new",), "base")
            for shader in ("scaled", "image", "image-bgra", "mask", "mask-bgra", "stretch", "stretch-both", "stretch-bgra",
