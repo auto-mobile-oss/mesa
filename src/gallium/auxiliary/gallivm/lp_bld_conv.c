@@ -62,6 +62,7 @@
 
 
 #include "util/half_float.h"
+#include "util/detect_arch.h"
 #include "util/u_cpu_detect.h"
 
 #include "lp_bld_type.h"
@@ -464,6 +465,65 @@ lp_build_unsigned_norm_to_float(struct gallivm_state *gallivm,
 
 
 /**
+ * 4x4x32 -> 1x16x8 with NEON's saturating narrowing, or the first elements of
+ * that for fewer than 4 sources. Same cases as the SSE2 path of lp_build_conv.
+ *
+ * The float to int conversion rounds to nearest even and saturates, and turns
+ * NaN into 0, so values out of range need no clamp before it.
+ */
+static LLVMValueRef
+lp_build_conv_4x4x32_to_16x8_neon(struct gallivm_state *gallivm,
+                                  struct lp_type src_type,
+                                  struct lp_type dst_type,
+                                  const LLVMValueRef *src, unsigned num_srcs)
+{
+   LLVMBuilderRef builder = gallivm->builder;
+   struct lp_build_context bld;
+   const struct lp_type i32x4 = lp_type_int_vec(32, 128);
+   const struct lp_type i16x4 = lp_type_int_vec(16, 64);
+   const struct lp_type i8x8 = lp_type_int_vec(8, 64);
+   LLVMValueRef tmp[4], half[2];
+
+   lp_build_context_init(&bld, gallivm, src_type);
+
+   for (unsigned i = 0; i < num_srcs; i++) {
+      if (src_type.floating) {
+         LLVMValueRef scale = lp_build_const_vec(gallivm, src_type,
+                                                 lp_const_scale(dst_type));
+         tmp[i] = LLVMBuildFMul(builder, src[i], scale, "");
+         tmp[i] = lp_build_intrinsic_unary(builder,
+                                           "llvm.aarch64.neon.fcvtns.v4i32.v4f32",
+                                           lp_build_vec_type(gallivm, i32x4),
+                                           tmp[i]);
+      } else if (!src_type.sign) {
+         /* The narrowing takes signed sources. */
+         tmp[i] = lp_build_min(&bld, src[i],
+                               lp_build_const_int_vec(gallivm, src_type, 255));
+      } else {
+         tmp[i] = src[i];
+      }
+      tmp[i] = lp_build_intrinsic_unary(builder,
+                                        "llvm.aarch64.neon.sqxtn.v4i16",
+                                        lp_build_vec_type(gallivm, i16x4),
+                                        tmp[i]);
+   }
+   for (unsigned i = num_srcs; i < 4; i++)
+      tmp[i] = tmp[i % num_srcs];
+
+   for (unsigned i = 0; i < 2; i++) {
+      half[i] = lp_build_concat(gallivm, &tmp[2 * i], i16x4, 2);
+      half[i] = lp_build_intrinsic_unary(builder,
+                                         dst_type.sign ?
+                                         "llvm.aarch64.neon.sqxtn.v8i8" :
+                                         "llvm.aarch64.neon.sqxtun.v8i8",
+                                         lp_build_vec_type(gallivm, i8x8),
+                                         half[i]);
+   }
+   return lp_build_concat(gallivm, half, i8x8, 2);
+}
+
+
+/**
  * Pick a suitable num_dsts for lp_build_conv to ensure optimal cases are used.
  *
  * Returns the number of dsts created from src
@@ -502,7 +562,8 @@ int lp_build_conv_auto(struct gallivm_state *gallivm,
 
       /* Special case 4x4x32 --> 1x16x8 */
       if (src_type.length == 4 &&
-            (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec))
+            (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec ||
+             DETECT_ARCH_AARCH64))
       {
          num_dsts = (num_srcs + 3) / 4;
          dst_type->length = num_srcs * 4 >= 16 ? 16 : num_srcs * 4;
@@ -610,8 +671,19 @@ lp_build_conv(struct gallivm_state *gallivm,
        ((dst_type.length == 16 && 4 * num_dsts == num_srcs) ||
         (num_dsts == 1 && dst_type.length * num_srcs == 16 && num_srcs != 3)) &&
 
-       (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec))
+       (util_get_cpu_caps()->has_sse2 || util_get_cpu_caps()->has_altivec ||
+        DETECT_ARCH_AARCH64))
    {
+      if (DETECT_ARCH_AARCH64) {
+         for (i = 0; i < num_dsts; ++i, src += 4) {
+            dst[i] = lp_build_conv_4x4x32_to_16x8_neon(gallivm, src_type, dst_type,
+                                                       src, MIN2(num_srcs, 4));
+         }
+         if (num_srcs < 4)
+            dst[0] = lp_build_extract_range(gallivm, dst[0], 0, dst_type.length);
+         return;
+      }
+
       struct lp_build_context bld;
       struct lp_type int16_type, int32_type;
       struct lp_type dst_type_ext = dst_type;
