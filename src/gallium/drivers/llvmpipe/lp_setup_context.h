@@ -106,7 +106,8 @@ struct lp_setup_context
    unsigned point_size_per_vertex:1;
    unsigned legacy_points:1;
    unsigned rasterizer_discard:1;
-   unsigned permit_linear_rasterizer:1;
+   unsigned permit_linear_rasterizer:1; /**< the next draws */
+   unsigned scene_linear:1;             /**< new scenes */
    unsigned multisample:1;
    unsigned rectangular_lines:1;
    unsigned cullmode:2; /**< PIPE_FACE_x */

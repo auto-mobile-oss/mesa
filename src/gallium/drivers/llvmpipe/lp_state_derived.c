@@ -239,19 +239,28 @@ check_linear_rasterizer(struct llvmpipe_context *lp)
     * handle if there's just one vp, and only when the linear rasterizer is
     * available, since setup scissors to the viewport only in that case. */
    const bool single_vp = lp->viewport_index_slot < 0;
-   const bool permit_linear = (!lp->framebuffer.zsbuf.texture &&
-                               valid_cb_format &&
-                               single_vp &&
-                               lp_setup_linear_rasterizer_supported());
+   const bool scene_linear = (valid_cb_format &&
+                              single_vp &&
+                              lp_setup_linear_rasterizer_supported());
+
+   /* Draws that use the depth or stencil buffer keep the exact clipping.  The
+    * others can have the guard band even if there is such a buffer: Android's
+    * windows have a stencil buffer that few draws use.
+    */
+   const struct pipe_depth_stencil_alpha_state *dsa = lp->depth_stencil;
+   const bool uses_zs = lp->framebuffer.zsbuf.texture &&
+                        (!dsa || dsa->depth_enabled ||
+                         dsa->depth_bounds_test || dsa->stencil[0].enabled);
+   const bool permit_linear = scene_linear && !uses_zs;
 
    /* Tell draw that we're happy doing our own x/y clipping.
     */
    bool clipping_changed = false;
    if (lp->permit_linear_rasterizer != permit_linear) {
       lp->permit_linear_rasterizer = permit_linear;
-      lp_setup_set_linear_mode(lp->setup, permit_linear);
       clipping_changed = true;
    }
+   lp_setup_set_linear_mode(lp->setup, permit_linear, scene_linear);
 
    if (lp->single_vp != single_vp) {
       lp->single_vp = single_vp;
@@ -260,7 +269,7 @@ check_linear_rasterizer(struct llvmpipe_context *lp)
 
    /* Disable xy clipping in linear mode.
     *
-    * Use a guard band if we don't have zsbuf.  Could enable
+    * Use a guard band if the draw doesn't use a zsbuf.  Could enable
     * guardband always - this just to be conservative.
     *
     * Because we have a layering violation where the draw module emits
@@ -288,7 +297,8 @@ void
 llvmpipe_update_derived_clear(struct llvmpipe_context *llvmpipe)
 {
    if (llvmpipe->dirty & (LP_NEW_FS |
-                          LP_NEW_FRAMEBUFFER))
+                          LP_NEW_FRAMEBUFFER |
+                          LP_NEW_DEPTH_STENCIL_ALPHA))
       check_linear_rasterizer(llvmpipe);
 }
 

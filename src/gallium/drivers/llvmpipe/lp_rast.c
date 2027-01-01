@@ -1047,6 +1047,9 @@ rasterize_bin(struct lp_rasterizer_task *task,
    } else if (info.type & LP_RAST_FLAGS_BLIT) {
       blit_rasterize_bin(task, bin);
    } else if (task->scene->permit_linear_rasterizer &&
+            /* this path has no depth or stencil test; the one below also runs
+             * the scanline shaders, for the draws that have none */
+            !task->scene->fb.zsbuf.texture &&
             /* the linear path does not count samples or invocations */
             !task->scene->num_active_queries &&
             !(LP_PERF & PERF_NO_RAST_LINEAR) &&

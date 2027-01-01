@@ -467,7 +467,8 @@ is_same_vec(nir_def *def, nir_def *src)
 
 /*
  * Is s a component of an input of this type and interpolation?  If so, set
- * its index and the component.
+ * its index and the component.  An input without perspective matches as one
+ * with: see linear_noperspective.
  */
 static bool
 match_input(const struct lp_fragment_shader *fs, nir_scalar s,
@@ -486,8 +487,13 @@ match_input(const struct lp_fragment_shader *fs, nir_scalar s,
    const nir_variable *var = deref->var;
    if (var->data.mode != nir_var_shader_in || var->type != type ||
        var->data.location < VARYING_SLOT_VAR0 || var->data.location_frac ||
-       var->data.driver_location >= PIPE_MAX_SHADER_INPUTS ||
-       fs->inputs[var->data.driver_location].interp != interp)
+       var->data.driver_location >= PIPE_MAX_SHADER_INPUTS)
+      return false;
+
+   enum lp_interp have = fs->inputs[var->data.driver_location].interp;
+   if (have == LP_INTERP_LINEAR)
+      have = LP_INTERP_PERSPECTIVE;
+   if (have != interp)
       return false;
 
    *input = var->data.driver_location;
@@ -1371,6 +1377,11 @@ llvmpipe_fs_analyse_nir(struct lp_fragment_shader *shader)
       match_texture_filter(shader->base.ir.nir, shader);
 
    if (shader->is_handle_copy) {
+      nir_foreach_shader_in_variable(var, shader->base.ir.nir) {
+         if (var->data.location >= VARYING_SLOT_VAR0 &&
+             shader->inputs[var->data.driver_location].interp == LP_INTERP_LINEAR)
+            shader->linear_noperspective = true;
+      }
       shader->kind = LP_FS_KIND_LLVM_LINEAR;
       return;
    }

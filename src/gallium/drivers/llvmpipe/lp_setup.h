@@ -154,7 +154,8 @@ lp_setup_linear_rasterizer_supported(void);
 
 void
 lp_setup_set_linear_mode(struct lp_setup_context *setup,
-                         bool permit_linear_rasterizer);
+                         bool permit_linear_rasterizer,
+                         bool scene_linear);
 
 void
 lp_setup_begin_query(struct lp_setup_context *setup,

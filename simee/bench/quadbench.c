@@ -29,6 +29,9 @@
 // --query-inside draws one render pass and begins and ends the query inside it.
 // --instances draws each quad N times (default 1), for a vertex shader that places them by instance.
 // --keep begins the render pass without a clear (LOAD_OP_DONT_CARE), to time what the clear costs.
+// --stencil gives the render pass a stencil buffer, cleared to 0, as Android's windows have. The quads
+// don't test it, but between the two halves of the instances some are drawn again with a test that
+// fails everywhere, so the frame is the same as without --stencil.
 // --no-check leaves out max_diff and off_pixels, for a fragment shader that changes the colors.
 //
 // --scaled times and draws bilinear filtering: the layer is a texture of hash noise SCALE (0.73)
@@ -144,12 +147,12 @@ struct ubo {
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: quadbench VERT.spv FRAG.spv [--width W] [--height H] [--layers N] [--frames N] [--warmup N] "
-                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full | --blur-none | --filter | --filter-all] [--query | --query-inside] [--no-check] [--keep] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
+                        "[--instances N] [--dump OUT.rgba] [--bgra] [--fade] [--push | --stretch | --stretch-both | --blur | --blur-full | --blur-none | --filter | --filter-all] [--query | --query-inside] [--no-check] [--keep] [--stencil] [--scaled [--mask] [--nearest]] [--strip | --strip-indexed | --batch | --loose]\n");
         return 2;
     }
     uint32_t width = 1080, height = 2400, layers = 3, frames = 200, warmup = 20, instances = 1;
     const char* dump = NULL;
-    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, blur = 0, filter = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0;
+    int scaled = 0, bgra = 0, fade = 0, push = 0, stretch = 0, blur = 0, filter = 0, query = 0, inside = 0, check = 1, mask = 0, nearest = 0, keep = 0, stencil = 0;
     int strip = 0, indexed = 1, batch = 0, loose = 0;
     for (int i = 3; i < argc; i += 2) {
         int flag = 1;
@@ -168,6 +171,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--query-inside")) query = inside = 1;
         else if (!strcmp(argv[i], "--no-check")) check = 0;
         else if (!strcmp(argv[i], "--keep")) keep = 1;
+        else if (!strcmp(argv[i], "--stencil")) stencil = 1;
         else if (!strcmp(argv[i], "--mask")) mask = 1;
         else if (!strcmp(argv[i], "--nearest")) nearest = 1;
         else if (!strcmp(argv[i], "--strip")) strip = 1, indexed = 0;
@@ -201,6 +205,7 @@ int main(int argc, char** argv) {
         check = 0;
     }
     if (!width || !height || !layers || !frames || !instances || (mask && !scaled)) return 2;
+    if (stencil && (batch || query || instances < 2)) return 2;
     if (batch && (strip || instances > UINT16_MAX / 4)) return 2;
     // The layer's size: the target's, or SCALE times it for --scaled.
     const double SCALE = 0.73;
@@ -257,6 +262,24 @@ int main(int argc, char** argv) {
                                      .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = formats[i],
                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(dev, &vci, NULL, &views[i]));
+    }
+
+    VkImageView stencil_view = VK_NULL_HANDLE;
+    if (stencil) {
+        VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_S8_UINT, .extent = extent, .mipLevels = 1, .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+        VkImage image;
+        CHECK(vkCreateImage(dev, &ci, NULL, &image));
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(dev, image, &req);
+        CHECK(vkBindImageMemory(dev, image, bind_memory(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), 0));
+        VkImageViewCreateInfo vci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image,
+                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_S8_UINT,
+                                     .subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(dev, &vci, NULL, &stencil_view));
     }
 
     // The layer's contents, with opaque alpha: a gradient, or hash noise for --scaled. The staging
@@ -375,22 +398,31 @@ int main(int argc, char** argv) {
         vkUpdateDescriptorSets(dev, blur ? 3 : 2, writes, 0, NULL);
     }
 
-    VkAttachmentDescription att = {.format = target_format, .samples = VK_SAMPLE_COUNT_1_BIT,
+    VkAttachmentDescription atts[2] = {{.format = target_format, .samples = VK_SAMPLE_COUNT_1_BIT,
                                    .loadOp = keep ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
                                    .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
                                    .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
                                    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                   .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+                                   .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL},
+                                  {.format = VK_FORMAT_S8_UINT, .samples = VK_SAMPLE_COUNT_1_BIT,
+                                   .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                   .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                   .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                                   .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                   .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
     VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference stencil_ref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1,
-                                .pColorAttachments = &ref};
-    VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1,
-                                   .pAttachments = &att, .subpassCount = 1, .pSubpasses = &sub};
+                                .pColorAttachments = &ref,
+                                .pDepthStencilAttachment = stencil ? &stencil_ref : NULL};
+    VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = stencil ? 2 : 1,
+                                   .pAttachments = atts, .subpassCount = 1, .pSubpasses = &sub};
     VkRenderPass rp;
     CHECK(vkCreateRenderPass(dev, &rpci, NULL, &rp));
+    const VkImageView fb_views[2] = {views[1], stencil_view};
     VkFramebufferCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp,
-                                   .attachmentCount = 1, .pAttachments = &views[1], .width = width,
+                                   .attachmentCount = stencil ? 2 : 1, .pAttachments = fb_views, .width = width,
                                    .height = height, .layers = 1};
     VkFramebuffer fb;
     CHECK(vkCreateFramebuffer(dev, &fci, NULL, &fb));
@@ -453,12 +485,22 @@ int main(int argc, char** argv) {
     VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                                                .attachmentCount = 1, .pAttachments = &blend,
                                                .blendConstants = {0.2f, 0.4f, 0.6f, 0.8f}};
+    VkPipelineDepthStencilStateCreateInfo dss = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                 .depthCompareOp = VK_COMPARE_OP_ALWAYS};
     VkGraphicsPipelineCreateInfo gpci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2,
                                          .pStages = stages, .pVertexInputState = &vis, .pInputAssemblyState = &ias,
                                          .pViewportState = &vps, .pRasterizationState = &rs, .pMultisampleState = &ms,
+                                         .pDepthStencilState = &dss,
                                          .pColorBlendState = &cbs, .layout = layout, .renderPass = rp};
     VkPipeline pipe;
     CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe));
+    VkPipeline tested = VK_NULL_HANDLE;
+    if (stencil) {  // passes where the stencil is 1: nowhere
+        dss.stencilTestEnable = VK_TRUE;
+        dss.front = (VkStencilOpState){.compareOp = VK_COMPARE_OP_EQUAL, .compareMask = 0xff, .reference = 1};
+        dss.back = dss.front;
+        CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &tested));
+    }
 
     VkCommandPoolCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0};
     VkCommandPool cpool;
@@ -513,9 +555,9 @@ int main(int argc, char** argv) {
         if (!inside) vkCmdBeginQuery(cb, qpool, 0, 0);
     }
     const int passes = query && !inside ? QUERY_PASSES : 1;
-    VkClearValue clear = {.color = {.float32 = {0, 0, 0, 1}}};
+    VkClearValue clear[2] = {{.color = {.float32 = {0, 0, 0, 1}}}};
     VkRenderPassBeginInfo rpbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb,
-                                  .renderArea = sc, .clearValueCount = 1, .pClearValues = &clear};
+                                  .renderArea = sc, .clearValueCount = stencil ? 2 : 1, .pClearValues = clear};
     VkDeviceSize zero = 0;
     for (int pass = 0; pass < passes; pass++) {
         if (pass) {
@@ -533,6 +575,16 @@ int main(int argc, char** argv) {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &sets[0], 0, NULL);
         if (push) vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size, push_data);
         for (uint32_t l = 0; l < layers; l++) {
+            if (stencil) {
+                const uint32_t half = instances / 2;
+                const uint32_t draws[3][2] = {{0, half}, {0, (instances + 7) / 8}, {half, instances - half}};
+                for (int d = 0; d < 3; d++) {
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d == 1 ? tested : pipe);
+                    if (indexed) vkCmdDrawIndexed(cb, count, draws[d][1], 0, 0, draws[d][0]);
+                    else vkCmdDraw(cb, count, draws[d][1], 0, draws[d][0]);
+                }
+                continue;
+            }
             if (indexed) vkCmdDrawIndexed(cb, count, instances, 0, 0, 0);
             else vkCmdDraw(cb, count, instances, 0, 0);
         }

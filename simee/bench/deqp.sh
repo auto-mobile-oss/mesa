@@ -37,6 +37,14 @@ CASE_GROUPS=(
   'dEQP-VK.pipeline.monolithic.multisample.variable_rate.*'
   'dEQP-VK.pipeline.monolithic.multisample.raster_samples.*'
   'dEQP-VK.pipeline.monolithic.multisample.mixed_count.*'
+  # Depth, stencil, clipping and interpolation: draws switch the guard band inside a render pass.
+  'dEQP-VK.pipeline.monolithic.stencil.format.s8_uint.states.fail_keep.*'
+  'dEQP-VK.pipeline.monolithic.depth.format.d32_sfloat.compare_ops.*'
+  'dEQP-VK.dynamic_state.monolithic.ds_state.*'
+  'dEQP-VK.fragment_operations.early_fragment.*'
+  'dEQP-VK.rasterization.interpolation.*'
+  'dEQP-VK.clipping.clip_volume.*'
+  'dEQP-VK.draw.renderpass.scissor.*'
 )
 
 case ${1:-} in
